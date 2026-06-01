@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import ResyCookieSync from "@/components/ResyCookieSync";
 export interface DayTimeWindow {
   start: string; // "18:30"
   end: string;   // "21:30"
@@ -231,6 +232,8 @@ export default function SettingsDrawer({
   const [newProfileName, setNewProfileName] = useState("");
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [bookmarkletCopied, setBookmarkletCopied] = useState(false);
+  const [showCookieSync, setShowCookieSync] = useState(false);
+  const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
   const [newBlackoutDate, setNewBlackoutDate] = useState("");
   const [newBlackoutNote, setNewBlackoutNote] = useState("");
 
@@ -238,6 +241,14 @@ export default function SettingsDrawer({
     setLocal(settings);
     if (settings.resyAuthToken) setTokenInput(settings.resyAuthToken);
   }, [settings]);
+
+  useEffect(() => {
+    if (!open) return;
+    fetch("/api/resy-cookies")
+      .then((r) => r.json())
+      .then((d) => setCookieSyncStatus(d))
+      .catch(() => {});
+  }, [open]);
 
   if (!open) return null;
 
@@ -287,6 +298,18 @@ export default function SettingsDrawer({
 
   return (
     <>
+      <ResyCookieSync
+        open={showCookieSync}
+        onClose={() => {
+          setShowCookieSync(false);
+          // Refresh sync status after modal closes
+          fetch("/api/resy-cookies")
+            .then((r) => r.json())
+            .then((d) => setCookieSyncStatus(d))
+            .catch(() => {});
+        }}
+      />
+
       <div className="fixed inset-0 bg-black/40 z-40 backdrop-blur-sm" onClick={onClose} />
 
       <div className="fixed right-0 top-0 bottom-0 w-full max-w-md bg-white z-50 shadow-2xl overflow-y-auto">
@@ -494,6 +517,32 @@ export default function SettingsDrawer({
                 {loginError && <p className="text-xs text-red-500">{loginError}</p>}
               </div>
             )}
+          </section>
+
+          {/* Cookie Sync */}
+          <section className="mb-6">
+            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Session Cookies</h3>
+            <div className="space-y-2">
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                Sync your browser&apos;s Resy cookies to improve notify reliability. Captured cookies are stored for 24 hours.
+              </p>
+              <button
+                onClick={() => setShowCookieSync(true)}
+                className="w-full flex items-center justify-between px-3 py-2.5 border border-stone-200 rounded-xl text-sm hover:bg-stone-50 transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  🔗
+                  <span className="font-medium text-charcoal">Sync Resy Session</span>
+                </span>
+                {cookieSyncStatus.synced ? (
+                  <span className="text-[10px] text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
+                    {cookieSyncStatus.cookieCount} cookies · {cookieSyncStatus.syncedAt ? new Date(cookieSyncStatus.syncedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "synced"}
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-stone-400">Not synced</span>
+                )}
+              </button>
+            </div>
           </section>
 
           {/* Dining Preferences */}

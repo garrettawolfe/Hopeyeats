@@ -207,3 +207,39 @@ export async function clearNotifyRecords(): Promise<void> {
   if (!r) return;
   await r.set(NOTIFIES_KEY, []);
 }
+
+// ─── Browser cookie sync (captured via bookmarklet on resy.com) ────────────
+
+const BROWSER_COOKIES_KEY = "wolfepack:cookies:browser";
+
+interface BrowserCookiePayload {
+  raw: string;
+  parsed: Record<string, string>;
+  localStorageData: Record<string, string>;
+  syncedAt: string;
+}
+
+export async function saveBrowserCookies(
+  raw: string,
+  parsed: Record<string, string>,
+  localStorageData: Record<string, string>,
+): Promise<void> {
+  const r = getRedis();
+  if (!r) return;
+  const payload: BrowserCookiePayload = { raw, parsed, localStorageData, syncedAt: new Date().toISOString() };
+  await r.set(BROWSER_COOKIES_KEY, payload, { ex: 60 * 60 * 24 }); // 24h
+}
+
+export async function loadBrowserCookies(): Promise<BrowserCookiePayload | null> {
+  const r = getRedis();
+  if (!r) return null;
+  return r.get<BrowserCookiePayload>(BROWSER_COOKIES_KEY);
+}
+
+export async function getBrowserCookieStatus(): Promise<{ synced: boolean; syncedAt?: string; cookieCount?: number }> {
+  const r = getRedis();
+  if (!r) return { synced: false };
+  const data = await r.get<BrowserCookiePayload>(BROWSER_COOKIES_KEY);
+  if (!data) return { synced: false };
+  return { synced: true, syncedAt: data.syncedAt, cookieCount: Object.keys(data.parsed).length };
+}

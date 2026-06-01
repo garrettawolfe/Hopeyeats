@@ -4,6 +4,7 @@ import {
   addNotifyRecords,
   listNotifyRecords,
   removeNotifyRecord,
+  loadBrowserCookies,
   type NotifyRecord,
 } from "@/lib/scheduledSnipes";
 import { restaurants } from "@/data/restaurants";
@@ -196,6 +197,13 @@ async function placeNotify(
   const headers = buildHeaders(authToken);
   headers["Content-Type"] = "application/x-www-form-urlencoded";
   if (venueUrl) headers["Referer"] = venueUrl;
+
+  // Attach browser cookies synced via bookmarklet (improves WAF trust)
+  const browserCookies = await loadBrowserCookies();
+  if (browserCookies?.raw) {
+    headers["Cookie"] = browserCookies.raw;
+    pushLog(`Using ${Object.keys(browserCookies.parsed).length} browser cookies`);
+  }
 
   // If a Cloudflare Worker relay is configured, route through it to avoid
   // Imperva IP-reputation blocks on Vercel datacenter IPs
