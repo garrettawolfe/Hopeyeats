@@ -170,6 +170,15 @@ export default function SettingsDrawer({
   const [newProfileName, setNewProfileName] = useState("");
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [showCookieSync, setShowCookieSync] = useState(false);
+  const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
+
+  useEffect(() => {
+    if (!open) return;
+    fetch("/api/resy-cookies")
+      .then((r) => r.json())
+      .then((d) => setCookieSyncStatus(d))
+      .catch(() => {});
+  }, [open]);
   const [newBlackoutDate, setNewBlackoutDate] = useState("");
   const [newBlackoutNote, setNewBlackoutNote] = useState("");
 
@@ -229,7 +238,10 @@ export default function SettingsDrawer({
     <>
       <ResyCookieSync
         open={showCookieSync}
-        onClose={() => setShowCookieSync(false)}
+        onClose={() => {
+          setShowCookieSync(false);
+          fetch("/api/resy-cookies").then((r) => r.json()).then((d) => setCookieSyncStatus(d)).catch(() => {});
+        }}
         onAuthToken={async (token) => {
           const result = await onResyTokenAuth(token);
           if (typeof result === "string") throw new Error(result);
@@ -316,12 +328,21 @@ export default function SettingsDrawer({
                       {resyAuth.firstName} {resyAuth.lastName}
                     </p>
                     <p className="text-xs text-emerald-600 mt-0.5">Auto-booking enabled</p>
-                    <button
-                      onClick={() => setShowCookieSync(true)}
-                      className="text-[10px] text-stone-400 hover:text-stone-600 mt-1 underline"
-                    >
-                      Re-sync session cookies
-                    </button>
+                    <div className="flex items-center gap-2 mt-1">
+                      <button
+                        onClick={() => setShowCookieSync(true)}
+                        className="text-[10px] text-stone-400 hover:text-stone-600 underline"
+                      >
+                        Re-sync session cookies
+                      </button>
+                      {cookieSyncStatus.synced ? (
+                        <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full">
+                          {cookieSyncStatus.cookieCount} cookies active
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-amber-500">no cookies synced</span>
+                      )}
+                    </div>
                   </div>
                   <button
                     onClick={() => { update({ resyAuthToken: "" }); onResyLogout(); }}
@@ -379,7 +400,16 @@ export default function SettingsDrawer({
                         </svg>
                         Sync from Resy.com
                       </button>
-                      <p className="text-[10px] text-stone-500">Opens resy.com — run a script in Console to capture your auth token and session cookies in one step.</p>
+                      <div className="flex items-center justify-between">
+                        <p className="text-[10px] text-stone-500">Opens resy.com — captures auth token + session cookies in one step.</p>
+                        {cookieSyncStatus.synced ? (
+                          <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full shrink-0 ml-2">
+                            {cookieSyncStatus.cookieCount} cookies
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-stone-400 shrink-0 ml-2">not synced</span>
+                        )}
+                      </div>
                       <div className="border-t border-stone-200 pt-2">
                         <p className="text-[10px] text-stone-400">Or paste token manually above, or find it in DevTools → Network → any api.resy.com request → <strong>x-resy-auth-token</strong> header.</p>
                       </div>
