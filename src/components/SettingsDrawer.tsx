@@ -1,8 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { SMS_GATEWAYS } from "@/lib/notifications";
-
+import ResyCookieSync from "@/components/ResyCookieSync";
 export interface DayTimeWindow {
   start: string; // "18:30"
   end: string;   // "21:30"
@@ -26,12 +25,6 @@ export interface AppSettings {
   // Per-user persistent state
   autoBookIds: string[];
   monitoredIds: string[];
-  // Notification
-  notifyEmail: string;
-  gmailUser: string;
-  gmailAppPassword: string;
-  smsPhone: string;
-  smsCarrier: string;
 }
 
 export const DEFAULT_DAY_TIME_WINDOWS: Record<string, DayTimeWindow> = {
@@ -56,11 +49,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   blackoutDates: [],
   autoBookIds: [],
   monitoredIds: [],
-  notifyEmail: "",
-  gmailUser: "",
-  gmailAppPassword: "",
-  smsPhone: "",
-  smsCarrier: "verizon",
 };
 
 const DAYS = [
@@ -244,6 +232,8 @@ export default function SettingsDrawer({
   const [newProfileName, setNewProfileName] = useState("");
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [bookmarkletCopied, setBookmarkletCopied] = useState(false);
+  const [showCookieSync, setShowCookieSync] = useState(false);
+  const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
   const [newBlackoutDate, setNewBlackoutDate] = useState("");
   const [newBlackoutNote, setNewBlackoutNote] = useState("");
 
@@ -251,6 +241,14 @@ export default function SettingsDrawer({
     setLocal(settings);
     if (settings.resyAuthToken) setTokenInput(settings.resyAuthToken);
   }, [settings]);
+
+  useEffect(() => {
+    if (!open) return;
+    fetch("/api/resy-cookies")
+      .then((r) => r.json())
+      .then((d) => setCookieSyncStatus(d))
+      .catch(() => {});
+  }, [open]);
 
   if (!open) return null;
 
@@ -300,6 +298,18 @@ export default function SettingsDrawer({
 
   return (
     <>
+      <ResyCookieSync
+        open={showCookieSync}
+        onClose={() => {
+          setShowCookieSync(false);
+          // Refresh sync status after modal closes
+          fetch("/api/resy-cookies")
+            .then((r) => r.json())
+            .then((d) => setCookieSyncStatus(d))
+            .catch(() => {});
+        }}
+      />
+
       <div className="fixed inset-0 bg-black/40 z-40 backdrop-blur-sm" onClick={onClose} />
 
       <div className="fixed right-0 top-0 bottom-0 w-full max-w-md bg-white z-50 shadow-2xl overflow-y-auto">
@@ -509,6 +519,32 @@ export default function SettingsDrawer({
             )}
           </section>
 
+          {/* Cookie Sync */}
+          <section className="mb-6">
+            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Session Cookies</h3>
+            <div className="space-y-2">
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                Sync your browser&apos;s Resy cookies to improve notify reliability. Captured cookies are stored for 24 hours.
+              </p>
+              <button
+                onClick={() => setShowCookieSync(true)}
+                className="w-full flex items-center justify-between px-3 py-2.5 border border-stone-200 rounded-xl text-sm hover:bg-stone-50 transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  🔗
+                  <span className="font-medium text-charcoal">Sync Resy Session</span>
+                </span>
+                {cookieSyncStatus.synced ? (
+                  <span className="text-[10px] text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
+                    {cookieSyncStatus.cookieCount} cookies · {cookieSyncStatus.syncedAt ? new Date(cookieSyncStatus.syncedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "synced"}
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-stone-400">Not synced</span>
+                )}
+              </button>
+            </div>
+          </section>
+
           {/* Dining Preferences */}
           <section className="mb-6">
             <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Dining Preferences</h3>
@@ -651,56 +687,6 @@ export default function SettingsDrawer({
             </div>
           </section>
 
-          {/* Notifications */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Notifications</h3>
-            <div className="space-y-2">
-              <input
-                type="email"
-                placeholder="Notification email"
-                value={local.notifyEmail}
-                onChange={(e) => update({ notifyEmail: e.target.value })}
-                className="w-full px-3 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
-              />
-              <div className="grid grid-cols-2 gap-2">
-                <input
-                  type="email"
-                  placeholder="Gmail (sender)"
-                  value={local.gmailUser}
-                  onChange={(e) => update({ gmailUser: e.target.value })}
-                  className="w-full px-2.5 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
-                />
-                <input
-                  type="password"
-                  placeholder="App password"
-                  value={local.gmailAppPassword}
-                  onChange={(e) => update({ gmailAppPassword: e.target.value })}
-                  className="w-full px-2.5 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
-                />
-              </div>
-              <div>
-                <label className="text-[10px] text-stone-500 mb-1 block">SMS (optional)</label>
-                <div className="flex gap-2">
-                  <input
-                    type="tel"
-                    placeholder="Phone"
-                    value={local.smsPhone}
-                    onChange={(e) => update({ smsPhone: e.target.value })}
-                    className="flex-1 px-2.5 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
-                  />
-                  <select
-                    value={local.smsCarrier}
-                    onChange={(e) => update({ smsCarrier: e.target.value })}
-                    className="px-2 py-2 border border-stone-200 rounded-xl text-sm bg-white"
-                  >
-                    {Object.keys(SMS_GATEWAYS).map((c) => (
-                      <option key={c} value={c}>{c.charAt(0).toUpperCase() + c.slice(1)}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-          </section>
         </div>
       </div>
     </>

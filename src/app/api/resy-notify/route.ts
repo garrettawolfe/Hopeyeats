@@ -4,6 +4,7 @@ import {
   addNotifyRecords,
   listNotifyRecords,
   removeNotifyRecord,
+  loadBrowserCookies,
   type NotifyRecord,
 } from "@/lib/scheduledSnipes";
 import { restaurants } from "@/data/restaurants";
@@ -193,32 +194,68 @@ async function placeNotify(
     ...(timePreferred ? { time_preferred: `${timePreferred}:00` } : {}),
   }).toString();
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt === 1) {
-      // 502 WAF block on first try — re-warm and retry once
-      pushLog("WAF 502 — re-warming for retry...");
-      await warmUpImperva();
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+  const headers = buildHeaders(authToken);
+  headers["Content-Type"] = "application/x-www-form-urlencoded";
+  if (venueUrl) headers["Referer"] = venueUrl;
 
-    const headers = buildHeaders(authToken);
-    headers["Content-Type"] = "application/x-www-form-urlencoded";
-    if (venueUrl) headers["Referer"] = venueUrl;
+  // Attach browser cookies synced via bookmarklet (improves WAF trust)
+  const browserCookies = await loadBrowserCookies();
+  if (browserCookies?.raw) {
+    headers["Cookie"] = browserCookies.raw;
+    pushLog(`Using ${Object.keys(browserCookies.parsed).length} browser cookies`);
+  }
 
+  // If a Cloudflare Worker relay is configured, route through it to avoid
+  // Imperva IP-reputation blocks on Vercel datacenter IPs
+  const relayUrl = process.env.RESY_RELAY_URL;
+  const relaySecret = process.env.RESY_RELAY_SECRET;
+
+  if (relayUrl && relaySecret) {
     try {
-      const res = await fetch(`${RESY_API_BASE}/3/notify`, { method: "POST", headers, body: formBody });
+      pushLog(`Routing via CF relay: ${relayUrl}`);
+      const relayRes = await fetch(relayUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ headers, body: formBody, secret: relaySecret }),
+      });
 
-      if (res.ok || res.status === 201) return { success: true };
-      if (res.status === 409) return { success: true }; // already on notify list
-
-      const text = await res.text().catch(() => "");
-      pushLog(`/3/notify → ${res.status}: ${text.slice(0, 300)}`);
-
-      if (res.status === 502 && attempt === 0) continue; // retry after warmup
-      return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
-    } catch (err) {
-      if (attempt === 1) return { success: false, error: String(err) };
+      if (!relayRes.ok) {
+        pushLog(`CF relay HTTP error ${relayRes.status} — falling back to direct`);
+      } else {
+        const data = await relayRes.json() as { status: number; ok: boolean; body: string; error?: string };
+        if (data.error) {
+          pushLog(`CF relay error: ${data.error} — falling back to direct`);
+        } else {
+          if (data.status === 200 || data.status === 201) return { success: true };
+          if (data.status === 409) return { success: true }; // already on notify list
+          if (data.status === 502) {
+            return { success: false, error: "WAF blocked via CF relay (Imperva also blocks Cloudflare IPs)" };
+          }
+          pushLog(`CF relay → Resy ${data.status}: ${data.body?.slice(0, 200)}`);
+          return { success: false, error: `HTTP ${data.status}: ${data.body?.slice(0, 200)}` };
+        }
+      }
+    } catch (relayErr) {
+      pushLog(`CF relay exception: ${relayErr} — falling back to direct`);
     }
   }
-  return { success: false, error: "All attempts failed" };
+
+  // Direct attempt (may be blocked by Imperva IP reputation from Vercel)
+  try {
+    const res = await fetch(`${RESY_API_BASE}/3/notify`, { method: "POST", headers, body: formBody });
+
+    if (res.ok || res.status === 201) return { success: true };
+    if (res.status === 409) return { success: true }; // already on notify list
+
+    const text = await res.text().catch(() => "");
+
+    if (res.status === 502) {
+      return { success: false, error: "WAF blocked (Imperva IP block — Vercel datacenter IP rejected)" };
+    }
+
+    pushLog(`/3/notify → ${res.status}: ${text.slice(0, 200)}`);
+    return { success: false, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
+  } catch (err) {
+    return { success: false, error: String(err) };
+  }
 }
