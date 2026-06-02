@@ -375,6 +375,30 @@ export default function SettingsDrawer({
 
                 {authMode === "token" ? (
                   <>
+                    <button
+                      onClick={() => setShowCookieSync(true)}
+                      className="w-full flex items-center justify-center gap-2 px-3 py-3 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/80 transition-colors"
+                    >
+                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                      </svg>
+                      Sync from Resy.com
+                    </button>
+                    <div className="flex items-center justify-between -mt-1">
+                      <p className="text-[10px] text-stone-400">Opens resy.com, runs a script to grab your token + cookies.</p>
+                      {cookieSyncStatus.synced ? (
+                        <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full shrink-0 ml-2 whitespace-nowrap">
+                          {cookieSyncStatus.cookieCount} cookies
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-stone-400 shrink-0 ml-2">not synced</span>
+                      )}
+                    </div>
+                    <div className="relative flex items-center gap-2">
+                      <div className="flex-1 h-px bg-stone-200" />
+                      <span className="text-[10px] text-stone-400 shrink-0">or paste token manually</span>
+                      <div className="flex-1 h-px bg-stone-200" />
+                    </div>
                     <textarea
                       placeholder="Paste your Resy auth token here..."
                       value={tokenInput}
@@ -385,35 +409,11 @@ export default function SettingsDrawer({
                     <button
                       onClick={handleTokenAuth}
                       disabled={loginLoading || !tokenInput.trim()}
-                      className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors disabled:opacity-40"
+                      className="w-full py-2.5 bg-stone-100 text-charcoal rounded-xl text-sm font-medium hover:bg-stone-200 transition-colors disabled:opacity-40"
                     >
                       {loginLoading ? "Validating..." : "Connect with Token"}
                     </button>
-                    <div className="bg-stone-50 rounded-xl p-3 space-y-2">
-                      <p className="text-[11px] font-medium text-charcoal">Get your token + sync session cookies:</p>
-                      <button
-                        onClick={() => setShowCookieSync(true)}
-                        className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-charcoal text-white rounded-lg text-xs font-medium hover:bg-charcoal/80 transition-colors"
-                      >
-                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                        </svg>
-                        Sync from Resy.com
-                      </button>
-                      <div className="flex items-center justify-between">
-                        <p className="text-[10px] text-stone-500">Opens resy.com — captures auth token + session cookies in one step.</p>
-                        {cookieSyncStatus.synced ? (
-                          <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full shrink-0 ml-2">
-                            {cookieSyncStatus.cookieCount} cookies
-                          </span>
-                        ) : (
-                          <span className="text-[10px] text-stone-400 shrink-0 ml-2">not synced</span>
-                        )}
-                      </div>
-                      <div className="border-t border-stone-200 pt-2">
-                        <p className="text-[10px] text-stone-400">Or paste token manually above, or find it in DevTools → Network → any api.resy.com request → <strong>x-resy-auth-token</strong> header.</p>
-                      </div>
-                    </div>
+                    <p className="text-[10px] text-stone-400">Find token in DevTools → Network → any api.resy.com request → <strong>x-resy-auth-token</strong> header.</p>
                   </>
                 ) : (
                   <>
