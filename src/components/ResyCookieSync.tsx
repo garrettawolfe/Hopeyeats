@@ -43,7 +43,7 @@ const SYNC_SCRIPT =
   `if(typeof sp==='string'&&sp.length>20&&sp.length<2000){t=sp;}` +
   `else if(sp&&sp.token&&typeof sp.token==='string'&&sp.token.length>20){t=sp.token;}` +
   `else if(sp&&sp.authToken&&typeof sp.authToken==='string'){t=sp.authToken;}}` +
-  `catch(xe){if(sv.length>20&&sv.length<2000&&sv.indexOf(' ')===-1&&sv.indexOf('{')===−1){t=sv;}}}}}}catch(e){}` +
+  `catch(xe){if(sv.length>20&&sv.length<2000&&sv.indexOf(' ')===-1&&sv.indexOf('{')===-1){t=sv;}}}}}}catch(e){}` +
   `if(!t){try{if(window.__NEXT_DATA__){` +
   `var nm=JSON.stringify(window.__NEXT_DATA__).match(/"(?:auth_?token|x-resy-auth-token)":"([^"]{20,})"/i);` +
   `if(nm)t=nm[1];}}catch(e){}}` +
