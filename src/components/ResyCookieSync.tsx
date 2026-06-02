@@ -2,78 +2,48 @@
 
 import { useState, useEffect, useRef } from "react";
 
-// Runs on resy.com: captures cookies + localStorage, then fetches api.resy.com/2/user
-// with credentials to extract the auth token (stored HTTP-only, only accessible server-side).
-// Shows a floating overlay — no fetch() to hopeyeats, so CSP isn't an issue.
+// Runs on resy.com: captures cookies + localStorage. Auth token cannot be extracted
+// programmatically (stored HTTP-only / in request headers only), so we skip the
+// api.resy.com fetch that returns 419. User gets cookies here; token via DevTools separately.
 const SYNC_SCRIPT =
   `(function(){` +
-  // Capture cookies + localStorage
   `var c=document.cookie,l={};` +
   `try{for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);l[k]=localStorage.getItem(k);}}catch(e){}` +
-  // Overlay builder (called after async token fetch resolves)
-  `function show(t){` +
-  `var p=JSON.stringify({cookies:c,localStorage:l,authToken:t||undefined});` +
+  `var p=JSON.stringify({cookies:c,localStorage:l});` +
   `var wrap=document.createElement('div');` +
   `wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2147483647;display:flex;align-items:center;justify-content:center;';` +
   `var box=document.createElement('div');` +
   `box.style.cssText='background:#fff;border-radius:12px;padding:20px;width:520px;max-width:92vw;box-shadow:0 8px 32px rgba(0,0,0,.3);font-family:sans-serif;';` +
-  `var sub=t?'Auth token found + cookies captured':'Cookies captured (no token found — connect manually in HopeYeats)';` +
-  `box.innerHTML='<div style="font-weight:700;font-size:15px;margin-bottom:4px">HopeYeats Session Sync</div>' +` +
-  `'<div style="font-size:12px;color:'+(t?'#16a34a':'#78716c')+';margin-bottom:10px">'+sub+' — click Copy All, then paste into HopeYeats</div>';` +
+  `box.innerHTML='<div style="font-weight:700;font-size:15px;margin-bottom:4px">HopeYeats — Session Cookies</div>' +` +
+  `'<div style="font-size:12px;color:#78716c;margin-bottom:10px">Click Copy All, then paste into HopeYeats to sync your session cookies.</div>';` +
   `var ta=document.createElement('textarea');` +
   `ta.value=p;ta.style.cssText='width:100%;height:90px;font-size:9px;font-family:monospace;border:1px solid #ddd;border-radius:6px;padding:8px;box-sizing:border-box;resize:none;';` +
   `var row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-top:10px;';` +
-  `var btn=document.createElement('button');` +
-  `btn.textContent='Copy All';` +
+  `var btn=document.createElement('button');btn.textContent='Copy All';` +
   `btn.style.cssText='flex:1;background:#111;color:#fff;border:none;padding:9px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:600;';` +
   `btn.onclick=function(){ta.select();try{navigator.clipboard.writeText(p).catch(function(){document.execCommand('copy');});}catch(e){document.execCommand('copy');}btn.textContent='Copied!';btn.style.background='#16a34a';};` +
-  `var cl=document.createElement('button');` +
-  `cl.textContent='Close';` +
+  `var cl=document.createElement('button');cl.textContent='Close';` +
   `cl.style.cssText='padding:9px 16px;border:1px solid #ddd;border-radius:7px;cursor:pointer;background:#fff;font-size:13px;';` +
   `cl.onclick=function(){document.body.removeChild(wrap);};` +
   `row.appendChild(btn);row.appendChild(cl);box.appendChild(ta);box.appendChild(row);wrap.appendChild(box);document.body.appendChild(wrap);ta.select();` +
-  `}` +
-  // Try localStorage / __NEXT_DATA__ first (sync, fast)
-  `var t='';` +
-  `try{for(var si=0;si<localStorage.length&&!t;si++){` +
-  `var sk=localStorage.key(si),skl=sk.toLowerCase();` +
-  `if(skl.indexOf('auth')!==-1||skl.indexOf('token')!==-1){` +
-  `var sv=localStorage.getItem(sk);if(sv){` +
-  `try{var sp=JSON.parse(sv);` +
-  `if(typeof sp==='string'&&sp.length>20&&sp.length<2000){t=sp;}` +
-  `else if(sp&&sp.token&&typeof sp.token==='string'&&sp.token.length>20){t=sp.token;}` +
-  `else if(sp&&sp.authToken&&typeof sp.authToken==='string'){t=sp.authToken;}}` +
-  `catch(xe){if(sv.length>20&&sv.length<2000&&sv.indexOf(' ')===-1&&sv.indexOf('{')===-1){t=sv;}}}}}}catch(e){}` +
-  `if(!t){try{if(window.__NEXT_DATA__){` +
-  `var nm=JSON.stringify(window.__NEXT_DATA__).match(/"(?:auth_?token|x-resy-auth-token)":"([^"]{20,})"/i);` +
-  `if(nm)t=nm[1];}}catch(e){}}` +
-  // If found sync, show immediately
-  `if(t){show(t);return;}` +
-  // Async fallback: fetch api.resy.com/2/user with browser session credentials
-  `try{` +
-  `fetch('https://api.resy.com/2/user',{credentials:'include',` +
-  `headers:{'Authorization':'ResyAPI api_key="VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5"','X-Origin':'https://resy.com'}})` +
-  `.then(function(r){return r.ok?r.json():null;})` +
-  `.then(function(d){show(d&&(d.token||d.auth_token||d.authToken||d.Token)||'');})` +
-  `.catch(function(){show('');});` +
-  `}catch(e){show('');}` +
   `})();`;
 
 interface Props {
   open: boolean;
   onClose: () => void;
-  /** Called when an auth token is found in the pasted payload */
   onAuthToken?: (token: string) => Promise<void>;
 }
 
 export default function ResyCookieSync({ open, onClose, onAuthToken }: Props) {
-  const [synced, setSynced] = useState(false);
+  const [phase, setPhase] = useState<"sync" | "token" | "done">("sync");
   const [cookieCount, setCookieCount] = useState(0);
-  const [authTokenCaptured, setAuthTokenCaptured] = useState(false);
   const [copied, setCopied] = useState(false);
   const [pasteValue, setPasteValue] = useState("");
+  const [tokenValue, setTokenValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [tokenSubmitting, setTokenSubmitting] = useState(false);
   const [pasteError, setPasteError] = useState("");
+  const [tokenError, setTokenError] = useState("");
   const bookmarkletRef = useRef<HTMLAnchorElement>(null);
 
   useEffect(() => {
@@ -84,21 +54,22 @@ export default function ResyCookieSync({ open, onClose, onAuthToken }: Props) {
 
   useEffect(() => {
     if (!open) return;
-    setSynced(false);
-    setAuthTokenCaptured(false);
+    setPhase("sync");
     setPasteValue("");
     setPasteError("");
+    setTokenValue("");
+    setTokenError("");
     window.open("https://resy.com", "_blank");
   }, [open]);
 
-  async function handleSubmit() {
+  async function handleSyncSubmit() {
     setPasteError("");
-    let parsed: { cookies: string; localStorage: Record<string, string>; authToken?: string };
+    let parsed: { cookies: string; localStorage: Record<string, string> };
     try {
       parsed = JSON.parse(pasteValue.trim());
       if (typeof parsed.cookies !== "string") throw new Error("missing cookies");
     } catch {
-      setPasteError("Invalid data — click Copy All in the overlay, then paste the full text.");
+      setPasteError("Invalid data — click Copy All in the overlay on resy.com, then paste the full text.");
       return;
     }
     setSubmitting(true);
@@ -106,31 +77,32 @@ export default function ResyCookieSync({ open, onClose, onAuthToken }: Props) {
       const res = await fetch("/api/resy-cookies", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          cookies: parsed.cookies,
-          localStorage: parsed.localStorage ?? {},
-          authToken: parsed.authToken,
-        }),
+        body: JSON.stringify({ cookies: parsed.cookies, localStorage: parsed.localStorage ?? {} }),
       });
-      const data = await res.json() as { ok: boolean; count?: number; authToken?: string | null; error?: string };
-      if (!data.ok) {
-        setPasteError(data.error ?? "Sync failed");
-        return;
-      }
+      const data = await res.json() as { ok: boolean; count?: number; error?: string };
+      if (!data.ok) { setPasteError(data.error ?? "Sync failed"); return; }
       setCookieCount(data.count ?? 0);
-      if (data.authToken && onAuthToken) {
-        try {
-          await onAuthToken(data.authToken);
-          setAuthTokenCaptured(true);
-        } catch {
-          // Cookies saved even if token auth fails
-        }
-      }
-      setSynced(true);
+      // Move to token phase if callback provided, otherwise done
+      setPhase(onAuthToken ? "token" : "done");
     } catch (e) {
       setPasteError(String(e));
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleTokenSubmit() {
+    const token = tokenValue.trim();
+    if (!token || !onAuthToken) return;
+    setTokenSubmitting(true);
+    setTokenError("");
+    try {
+      await onAuthToken(token);
+      setPhase("done");
+    } catch (e) {
+      setTokenError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTokenSubmitting(false);
     }
   }
 
@@ -146,70 +118,54 @@ export default function ResyCookieSync({ open, onClose, onAuthToken }: Props) {
           <button onClick={onClose} className="text-stone-400 hover:text-stone-600 text-lg leading-none">×</button>
         </div>
 
-        {synced ? (
+        {phase === "done" && (
           <div className="text-center space-y-3 py-2">
             <div className="text-5xl">✓</div>
             <p className="font-medium text-emerald-700 text-lg">{cookieCount} cookies synced</p>
-            {authTokenCaptured && (
-              <p className="text-sm font-medium text-emerald-600">Resy account connected</p>
-            )}
-            <p className="text-sm text-stone-500 leading-relaxed">
-              {authTokenCaptured
-                ? "Your Resy account is connected and session cookies are active."
-                : "Session cookies saved. Auth token not found — connect your account manually in Settings."}
-            </p>
-            <button
-              onClick={onClose}
-              className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors"
-            >
+            <p className="text-sm text-stone-500">Session cookies are active for notify requests. They expire in 24 hours.</p>
+            <button onClick={onClose} className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors">
               Done
             </button>
           </div>
-        ) : (
+        )}
+
+        {phase === "sync" && (
           <>
+            {/* Step 1 */}
             <div className="flex items-start gap-3 text-sm">
               <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">1</span>
-              <span className="text-stone-600">Resy opened in a new tab — make sure you&apos;re logged in, then come back here.</span>
+              <span className="text-stone-600">Resy opened in a new tab — make sure you&apos;re logged in.</span>
             </div>
 
+            {/* Step 2 */}
             <div className="space-y-2">
               <div className="flex items-start gap-3 text-sm">
                 <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">2</span>
-                <span className="text-stone-600">On the Resy tab, open Console (F12 → Console), paste this script, and press Enter:</span>
+                <span className="text-stone-600">On the Resy tab: F12 → Console → paste this script → Enter:</span>
               </div>
               <div className="ml-8 space-y-1.5">
                 <div className="relative">
-                  <pre className="bg-stone-50 rounded-lg p-3 text-[9px] font-mono text-stone-600 overflow-x-auto whitespace-pre-wrap break-all leading-relaxed max-h-16">
-                    {SYNC_SCRIPT}
-                  </pre>
+                  <pre className="bg-stone-50 rounded-lg p-3 text-[9px] font-mono text-stone-600 overflow-x-auto whitespace-pre-wrap break-all leading-relaxed max-h-16">{SYNC_SCRIPT}</pre>
                   <button
-                    onClick={() => {
-                      navigator.clipboard.writeText(SYNC_SCRIPT);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 2000);
-                    }}
+                    onClick={() => { navigator.clipboard.writeText(SYNC_SCRIPT); setCopied(true); setTimeout(() => setCopied(false), 2000); }}
                     className="absolute top-2 right-2 text-[10px] bg-white border border-stone-200 rounded px-2 py-1 hover:bg-stone-50 transition-colors"
                   >
                     {copied ? "✓" : "Copy"}
                   </button>
                 </div>
-                <p className="text-[10px] text-stone-400">Or drag the bookmarklet to your bar and click it on the Resy tab:</p>
-                <a
-                  ref={bookmarkletRef}
-                  href="#"
-                  draggable
-                  onClick={(e) => e.preventDefault()}
-                  className="inline-flex items-center gap-2 px-3 py-2 bg-amber-50 border-2 border-dashed border-amber-300 rounded-xl text-xs font-medium text-charcoal cursor-grab active:cursor-grabbing hover:bg-amber-100 transition-colors select-none"
-                >
+                <p className="text-[10px] text-stone-400">Or drag the bookmarklet:</p>
+                <a ref={bookmarkletRef} href="#" draggable onClick={(e) => e.preventDefault()}
+                  className="inline-flex items-center gap-2 px-3 py-2 bg-amber-50 border-2 border-dashed border-amber-300 rounded-xl text-xs font-medium text-charcoal cursor-grab active:cursor-grabbing hover:bg-amber-100 transition-colors select-none">
                   🔗 Sync to HopeYeats
                 </a>
               </div>
             </div>
 
+            {/* Step 3 */}
             <div className="space-y-2">
               <div className="flex items-start gap-3 text-sm">
                 <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">3</span>
-                <span className="text-stone-600">Click <strong>Copy All</strong> in the overlay, then paste it below:</span>
+                <span className="text-stone-600">Click <strong>Copy All</strong> in the overlay, then paste below:</span>
               </div>
               <div className="ml-8 space-y-2">
                 <textarea
@@ -221,13 +177,55 @@ export default function ResyCookieSync({ open, onClose, onAuthToken }: Props) {
                 />
                 {pasteError && <p className="text-[11px] text-red-500">{pasteError}</p>}
                 <button
-                  onClick={handleSubmit}
+                  onClick={handleSyncSubmit}
                   disabled={submitting || !pasteValue.trim()}
                   className="w-full py-2 bg-charcoal text-white rounded-xl text-sm font-medium disabled:opacity-40 hover:bg-charcoal/90 transition-colors"
                 >
-                  {submitting ? "Syncing…" : "Sync Session"}
+                  {submitting ? "Syncing…" : "Sync Cookies"}
                 </button>
               </div>
+            </div>
+          </>
+        )}
+
+        {phase === "token" && (
+          <>
+            <div className="flex items-center gap-2 text-sm">
+              <span className="text-emerald-600 font-medium">✓ {cookieCount} cookies saved</span>
+            </div>
+
+            <div className="bg-stone-50 rounded-xl p-4 space-y-2">
+              <p className="text-sm font-medium text-charcoal">Now connect your Resy account</p>
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                Get your auth token from the Resy tab:
+              </p>
+              <ol className="text-[11px] text-stone-600 space-y-1 list-decimal pl-4">
+                <li>F12 → <strong>Network</strong> tab → check <strong>Preserve log</strong></li>
+                <li>Click any link on resy.com to trigger a request</li>
+                <li>Filter by <code className="bg-stone-200 px-1 rounded">api.resy.com</code></li>
+                <li>Click any request → <strong>Headers</strong> → copy <code className="bg-stone-200 px-1 rounded">x-resy-auth-token</code></li>
+              </ol>
+            </div>
+
+            <div className="space-y-2">
+              <textarea
+                value={tokenValue}
+                onChange={(e) => setTokenValue(e.target.value)}
+                placeholder="Paste x-resy-auth-token value here…"
+                rows={2}
+                className="w-full text-[10px] font-mono border border-stone-200 rounded-lg p-2 resize-none focus:outline-none focus:ring-2 focus:ring-charcoal/20 placeholder-stone-300"
+              />
+              {tokenError && <p className="text-[11px] text-red-500">{tokenError}</p>}
+              <button
+                onClick={handleTokenSubmit}
+                disabled={tokenSubmitting || !tokenValue.trim()}
+                className="w-full py-2 bg-charcoal text-white rounded-xl text-sm font-medium disabled:opacity-40 hover:bg-charcoal/90 transition-colors"
+              >
+                {tokenSubmitting ? "Connecting…" : "Connect Account"}
+              </button>
+              <button onClick={() => setPhase("done")} className="w-full py-1.5 text-xs text-stone-400 hover:text-stone-600">
+                Skip — I&apos;ll connect later
+              </button>
             </div>
           </>
         )}
