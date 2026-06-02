@@ -128,68 +128,6 @@ export function saveSettings(s: AppSettings, profileName?: string): void {
   localStorage.setItem(profileStorageKey(name), JSON.stringify(s));
 }
 
-// --- Bookmarklet ---
-
-const BOOKMARKLET_CODE = `javascript:void((function(){` +
-  /* Step 1: Check cookies with broad patterns */
-  `var t='';try{var cookies=document.cookie.split(';');` +
-  `var patterns=['authtoken','resytoken','_resy_auth','resy_auth','x-resy-auth','auth_token','token'];` +
-  `for(var i=0;i<cookies.length;i++){var c=cookies[i].trim();var cl=c.toLowerCase();` +
-  `for(var j=0;j<patterns.length;j++){if(cl.startsWith(patterns[j]+'=')){` +
-  `t=decodeURIComponent(c.split('=').slice(1).join('='));break}}if(t)break}}catch(e){}` +
-  /* Step 2: Search all localStorage and sessionStorage keys */
-  `if(!t){try{var stores=[localStorage,sessionStorage];` +
-  `for(var s=0;s<stores.length;s++){if(t)break;var store=stores[s];` +
-  `for(var k=0;k<store.length;k++){var key=store.key(k);var kl=key.toLowerCase();` +
-  `if(kl.indexOf('auth')!==-1||kl.indexOf('token')!==-1||kl.indexOf('resy')!==-1){` +
-  `var val=store.getItem(key);if(val){` +
-  /* Try to parse JSON values that might contain a token */
-  `try{var parsed=JSON.parse(val);` +
-  `if(typeof parsed==='string'){t=parsed}` +
-  `else if(parsed.token){t=parsed.token}` +
-  `else if(parsed.authToken){t=parsed.authToken}` +
-  `else if(parsed.auth_token){t=parsed.auth_token}` +
-  `}catch(e){if(val.length>20&&val.length<500&&!/\\s/.test(val)){t=val}}` +
-  `if(t)break}}}}}catch(e){}}` +
-  /* Step 3: Try __NEXT_DATA__ and other global JS objects */
-  `if(!t){try{` +
-  `if(window.__NEXT_DATA__){var nd=JSON.stringify(window.__NEXT_DATA__);` +
-  `var m=nd.match(/"(?:auth_?token|token|x-resy-auth-token)":"([^"]+)"/i);if(m)t=m[1]}` +
-  `}catch(e){}}` +
-  `if(!t){try{` +
-  `var state=null;` +
-  `if(window.__REDUX_STORE__){state=window.__REDUX_STORE__.getState()}` +
-  `else if(window.__store__){state=window.__store__.getState()}` +
-  `else if(window.__NEXT_REDUX_STORE__){state=window.__NEXT_REDUX_STORE__.getState()}` +
-  `if(state){var ss=JSON.stringify(state);` +
-  `var rm=ss.match(/"(?:auth_?token|token)":"([^"]{20,})"/i);if(rm)t=rm[1]}` +
-  `}catch(e){}}` +
-  /* Step 4: Fetch api.resy.com/2/user with credentials */
-  `if(!t){` +
-  `try{fetch('https://api.resy.com/2/user',{method:'GET',credentials:'include',` +
-  `headers:{'Authorization':'ResyAPI api_key="VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5"'}` +
-  `}).then(function(r){if(r.ok)return r.json();throw new Error('not ok')` +
-  `}).then(function(d){` +
-  `var found=d.token||d.auth_token||d.authToken||'';` +
-  `if(found){window.prompt('Resy auth token (Cmd+C / Ctrl+C to copy):',found)}` +
-  `else{showManualPrompt()}` +
-  `}).catch(function(){showManualPrompt()})}catch(e){showManualPrompt()}}` +
-  /* If we already found a token synchronously, show it */
-  `if(t){window.prompt('Resy auth token (Cmd+C / Ctrl+C to copy):',t)}` +
-  /* Step 5: Manual prompt fallback */
-  `function showManualPrompt(){` +
-  `var manual=window.prompt(` +
-  `'Could not find token automatically.\\n\\n'+` +
-  `'To find it manually:\\n'+` +
-  `'1. Open DevTools (F12 or Cmd+Opt+I)\\n'+` +
-  `'2. Go to the Network tab\\n'+` +
-  `'3. Click any link on resy.com\\n'+` +
-  `'4. Find a request to api.resy.com\\n'+` +
-  `'5. Look for the x-resy-auth-token header\\n'+` +
-  `'6. Paste it below:','');` +
-  `if(manual&&manual.trim()){window.prompt('Your token (Cmd+C / Ctrl+C to copy):',manual.trim())}}` +
-  `})())`;
-
 // --- Component ---
 
 interface Props {
@@ -231,9 +169,7 @@ export default function SettingsDrawer({
   const [tokenInput, setTokenInput] = useState(settings.resyAuthToken || "");
   const [newProfileName, setNewProfileName] = useState("");
   const [showNewProfile, setShowNewProfile] = useState(false);
-  const [bookmarkletCopied, setBookmarkletCopied] = useState(false);
   const [showCookieSync, setShowCookieSync] = useState(false);
-  const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
   const [newBlackoutDate, setNewBlackoutDate] = useState("");
   const [newBlackoutNote, setNewBlackoutNote] = useState("");
 
@@ -242,13 +178,6 @@ export default function SettingsDrawer({
     if (settings.resyAuthToken) setTokenInput(settings.resyAuthToken);
   }, [settings]);
 
-  useEffect(() => {
-    if (!open) return;
-    fetch("/api/resy-cookies")
-      .then((r) => r.json())
-      .then((d) => setCookieSyncStatus(d))
-      .catch(() => {});
-  }, [open]);
 
   if (!open) return null;
 
@@ -300,13 +229,11 @@ export default function SettingsDrawer({
     <>
       <ResyCookieSync
         open={showCookieSync}
-        onClose={() => {
-          setShowCookieSync(false);
-          // Refresh sync status after modal closes
-          fetch("/api/resy-cookies")
-            .then((r) => r.json())
-            .then((d) => setCookieSyncStatus(d))
-            .catch(() => {});
+        onClose={() => setShowCookieSync(false)}
+        onAuthToken={async (token) => {
+          const result = await onResyTokenAuth(token);
+          if (typeof result === "string") throw new Error(result);
+          update({ resyAuthToken: token });
         }}
       />
 
@@ -389,6 +316,12 @@ export default function SettingsDrawer({
                       {resyAuth.firstName} {resyAuth.lastName}
                     </p>
                     <p className="text-xs text-emerald-600 mt-0.5">Auto-booking enabled</p>
+                    <button
+                      onClick={() => setShowCookieSync(true)}
+                      className="text-[10px] text-stone-400 hover:text-stone-600 mt-1 underline"
+                    >
+                      Re-sync session cookies
+                    </button>
                   </div>
                   <button
                     onClick={() => { update({ resyAuthToken: "" }); onResyLogout(); }}
@@ -436,36 +369,19 @@ export default function SettingsDrawer({
                       {loginLoading ? "Validating..." : "Connect with Token"}
                     </button>
                     <div className="bg-stone-50 rounded-xl p-3 space-y-2">
-                      <p className="text-[11px] font-medium text-charcoal">Get your token:</p>
-                      <div className="space-y-2">
-                        <button
-                          onClick={() => {
-                            navigator.clipboard.writeText(BOOKMARKLET_CODE).then(() => {
-                              setBookmarkletCopied(true);
-                              setTimeout(() => setBookmarkletCopied(false), 3000);
-                            });
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-charcoal text-white rounded-lg text-xs font-medium hover:bg-charcoal/80 transition-colors"
-                        >
-                          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                          </svg>
-                          {bookmarkletCopied ? "Copied!" : "Copy Bookmarklet Code"}
-                        </button>
-                        <p className="text-[10px] text-stone-500">
-                          {bookmarkletCopied
-                            ? "Now create a new bookmark, paste this as the URL, then click it on resy.com"
-                            : "Copy, then create a new bookmark and paste as the URL. Click it on resy.com while logged in."}
-                        </p>
-                      </div>
-                      <div className="border-t border-stone-200 pt-2 mt-2">
-                        <p className="text-[11px] font-medium text-charcoal mb-1">Or manually:</p>
-                        <ol className="text-[10px] text-stone-500 space-y-0.5 list-decimal pl-3.5">
-                          <li>Go to <a href="https://resy.com" target="_blank" rel="noopener noreferrer" className="underline text-stone-600">resy.com</a> and log in</li>
-                          <li>Open DevTools (F12) &rarr; <strong>Network</strong> tab</li>
-                          <li>Click around, find a request to api.resy.com</li>
-                          <li>Copy the <strong>x-resy-auth-token</strong> header value</li>
-                        </ol>
+                      <p className="text-[11px] font-medium text-charcoal">Get your token + sync session cookies:</p>
+                      <button
+                        onClick={() => setShowCookieSync(true)}
+                        className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-charcoal text-white rounded-lg text-xs font-medium hover:bg-charcoal/80 transition-colors"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                        Sync from Resy.com
+                      </button>
+                      <p className="text-[10px] text-stone-500">Opens resy.com — run a script in Console to capture your auth token and session cookies in one step.</p>
+                      <div className="border-t border-stone-200 pt-2">
+                        <p className="text-[10px] text-stone-400">Or paste token manually above, or find it in DevTools → Network → any api.resy.com request → <strong>x-resy-auth-token</strong> header.</p>
                       </div>
                     </div>
                   </>
@@ -517,32 +433,6 @@ export default function SettingsDrawer({
                 {loginError && <p className="text-xs text-red-500">{loginError}</p>}
               </div>
             )}
-          </section>
-
-          {/* Cookie Sync */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Session Cookies</h3>
-            <div className="space-y-2">
-              <p className="text-[11px] text-stone-500 leading-relaxed">
-                Sync your browser&apos;s Resy cookies to improve notify reliability. Captured cookies are stored for 24 hours.
-              </p>
-              <button
-                onClick={() => setShowCookieSync(true)}
-                className="w-full flex items-center justify-between px-3 py-2.5 border border-stone-200 rounded-xl text-sm hover:bg-stone-50 transition-colors"
-              >
-                <span className="flex items-center gap-2">
-                  🔗
-                  <span className="font-medium text-charcoal">Sync Resy Session</span>
-                </span>
-                {cookieSyncStatus.synced ? (
-                  <span className="text-[10px] text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
-                    {cookieSyncStatus.cookieCount} cookies · {cookieSyncStatus.syncedAt ? new Date(cookieSyncStatus.syncedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "synced"}
-                  </span>
-                ) : (
-                  <span className="text-[10px] text-stone-400">Not synced</span>
-                )}
-              </button>
-            </div>
           </section>
 
           {/* Dining Preferences */}

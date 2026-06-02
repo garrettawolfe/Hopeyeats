@@ -12,12 +12,13 @@ export async function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS });
 }
 
-/** POST — receives cookies from bookmarklet running on resy.com */
+/** POST — receives cookies (and optionally auth token) from the in-app sync modal */
 export async function POST(request: Request) {
   try {
-    const { cookies, localStorage: ls } = await request.json() as {
+    const { cookies, localStorage: ls, authToken } = await request.json() as {
       cookies: string;
       localStorage: Record<string, string>;
+      authToken?: string;
     };
 
     const parsed: Record<string, string> = {};
@@ -36,7 +37,11 @@ export async function POST(request: Request) {
     await saveBrowserCookies(cookies || "", parsed, ls || {});
     console.log(`[CookieSync] Saved ${Object.keys(parsed).length} cookies from browser`);
 
-    return NextResponse.json({ ok: true, count: Object.keys(parsed).length }, { headers: CORS });
+    return NextResponse.json({
+      ok: true,
+      count: Object.keys(parsed).length,
+      authToken: authToken || null,
+    }, { headers: CORS });
   } catch (err) {
     console.error("[CookieSync] Error:", err);
     return NextResponse.json({ ok: false, error: String(err) }, { status: 500, headers: CORS });
