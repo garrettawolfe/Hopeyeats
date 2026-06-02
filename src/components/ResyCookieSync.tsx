@@ -2,13 +2,34 @@
 
 import { useState, useEffect, useRef } from "react";
 
-// Runs on resy.com: captures cookies + localStorage, shows them via prompt() so the
-// user can copy-paste the JSON into the HopeYeats modal (no fetch — avoids CSP block).
+// Runs on resy.com: captures cookies + localStorage, injects a floating overlay
+// with a textarea so the user can select-all and copy without prompt() size limits.
+// No fetch() — avoids resy.com's CSP connect-src restrictions entirely.
 const SYNC_SCRIPT =
   `(function(){` +
   `var c=document.cookie,l={};` +
   `try{for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);l[k]=localStorage.getItem(k);}}catch(e){}` +
-  `prompt('Copy this and paste into HopeYeats:',JSON.stringify({cookies:c,localStorage:l}));` +
+  `var p=JSON.stringify({cookies:c,localStorage:l});` +
+  `var wrap=document.createElement('div');` +
+  `wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2147483647;display:flex;align-items:center;justify-content:center;';` +
+  `var box=document.createElement('div');` +
+  `box.style.cssText='background:#fff;border-radius:12px;padding:20px;width:520px;max-width:92vw;box-shadow:0 8px 32px rgba(0,0,0,.3);font-family:sans-serif;';` +
+  `box.innerHTML='<div style="font-weight:700;font-size:15px;margin-bottom:4px">HopeYeats Cookie Sync</div><div style="font-size:12px;color:#666;margin-bottom:10px">Select all → Copy → paste into HopeYeats</div>';` +
+  `var ta=document.createElement('textarea');` +
+  `ta.value=p;ta.style.cssText='width:100%;height:110px;font-size:9px;font-family:monospace;border:1px solid #ddd;border-radius:6px;padding:8px;box-sizing:border-box;resize:none;';` +
+  `var row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-top:10px;';` +
+  `var btn=document.createElement('button');` +
+  `btn.textContent='Copy All';` +
+  `btn.style.cssText='flex:1;background:#111;color:#fff;border:none;padding:9px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:600;';` +
+  `btn.onclick=function(){ta.select();try{navigator.clipboard.writeText(p).catch(function(){document.execCommand('copy');});}catch(e){document.execCommand('copy');}btn.textContent='Copied!';btn.style.background='#16a34a';};` +
+  `var cl=document.createElement('button');` +
+  `cl.textContent='Close';` +
+  `cl.style.cssText='padding:9px 16px;border:1px solid #ddd;border-radius:7px;cursor:pointer;background:#fff;font-size:13px;';` +
+  `cl.onclick=function(){document.body.removeChild(wrap);};` +
+  `row.appendChild(btn);row.appendChild(cl);` +
+  `box.appendChild(ta);box.appendChild(row);` +
+  `wrap.appendChild(box);document.body.appendChild(wrap);` +
+  `ta.select();` +
   `})();`;
 
 interface Props {
@@ -114,7 +135,7 @@ export default function ResyCookieSync({ open, onClose }: Props) {
             <div className="space-y-2">
               <div className="flex items-start gap-3 text-sm">
                 <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">2</span>
-                <span className="text-stone-600">On the Resy tab, open the browser Console (F12 → Console) and paste this script:</span>
+                <span className="text-stone-600">On the Resy tab, open the browser Console (F12 → Console), paste this script, and press Enter — a copy box will appear:</span>
               </div>
               <div className="ml-8 space-y-1.5">
                 <div className="relative">
@@ -149,7 +170,7 @@ export default function ResyCookieSync({ open, onClose }: Props) {
             <div className="space-y-2">
               <div className="flex items-start gap-3 text-sm">
                 <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">3</span>
-                <span className="text-stone-600">A dialog will appear on Resy — copy the text and paste it below:</span>
+                <span className="text-stone-600">Click <strong>Copy All</strong> in the overlay, then paste it below:</span>
               </div>
               <div className="ml-8 space-y-2">
                 <textarea
