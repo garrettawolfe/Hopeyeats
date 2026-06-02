@@ -1,18 +1,14 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef } from "react";
 
-// Runs on resy.com: captures document.cookie + localStorage, POSTs to our API
+// Runs on resy.com: captures cookies + localStorage, shows them via prompt() so the
+// user can copy-paste the JSON into the HopeYeats modal (no fetch — avoids CSP block).
 const SYNC_SCRIPT =
   `(function(){` +
   `var c=document.cookie,l={};` +
   `try{for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);l[k]=localStorage.getItem(k);}}catch(e){}` +
-  `fetch('https://hopeyeats.vercel.app/api/resy-cookies',{` +
-  `method:'POST',headers:{'Content-Type':'application/json'},` +
-  `body:JSON.stringify({cookies:c,localStorage:l})` +
-  `}).then(function(r){return r.json();})` +
-  `.then(function(d){alert(d.ok?'\\u2713 Synced to HopeYeats! ('+d.count+' cookies)':'Error: '+(d.error||'?'));})` +
-  `.catch(function(e){alert('Sync failed: '+e.message);});` +
+  `prompt('Copy this and paste into HopeYeats:',JSON.stringify({cookies:c,localStorage:l}));` +
   `})();`;
 
 interface Props {
@@ -24,10 +20,10 @@ export default function ResyCookieSync({ open, onClose }: Props) {
   const [synced, setSynced] = useState(false);
   const [cookieCount, setCookieCount] = useState(0);
   const [copied, setCopied] = useState(false);
-  const [polling, setPolling] = useState(false);
+  const [pasteValue, setPasteValue] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [pasteError, setPasteError] = useState("");
   const bookmarkletRef = useRef<HTMLAnchorElement>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const baselineRef = useRef<string | null>(null); // syncedAt before this session opened
 
   // Set bookmarklet href — bypasses React's javascript: protocol sanitization
   useEffect(() => {
@@ -36,46 +32,45 @@ export default function ResyCookieSync({ open, onClose }: Props) {
     }
   }, [open]);
 
-  const checkSync = useCallback(async () => {
-    try {
-      const res = await fetch("/api/resy-cookies");
-      const data = await res.json() as { synced: boolean; syncedAt?: string; cookieCount?: number };
-      if (data.synced && data.syncedAt && data.syncedAt !== baselineRef.current) {
-        setSynced(true);
-        setCookieCount(data.cookieCount ?? 0);
-        setPolling(false);
-      }
-    } catch { /* ignore */ }
-  }, []);
-
-  // On open: record current sync baseline, open resy.com, start polling
+  // Open resy.com when modal opens
   useEffect(() => {
     if (!open) return;
     setSynced(false);
-
-    // Snapshot current syncedAt so we only fire on a NEW sync
-    fetch("/api/resy-cookies")
-      .then((r) => r.json())
-      .then((d: { synced: boolean; syncedAt?: string }) => { baselineRef.current = d.syncedAt ?? null; })
-      .catch(() => { baselineRef.current = null; });
-
+    setPasteValue("");
+    setPasteError("");
     window.open("https://resy.com", "_blank");
-    setPolling(true);
   }, [open]);
 
-  // Poll every 2s while waiting
-  useEffect(() => {
-    if (!polling) {
-      if (pollRef.current) clearInterval(pollRef.current);
+  async function handleSubmit() {
+    setPasteError("");
+    let parsed: { cookies: string; localStorage: Record<string, string> };
+    try {
+      parsed = JSON.parse(pasteValue.trim());
+      if (typeof parsed.cookies !== "string") throw new Error("missing cookies");
+    } catch {
+      setPasteError("Invalid data — copy the full text from the prompt dialog.");
       return;
     }
-    pollRef.current = setInterval(checkSync, 2000);
-    return () => { if (pollRef.current) clearInterval(pollRef.current); };
-  }, [polling, checkSync]);
-
-  useEffect(() => {
-    if (!open) setPolling(false);
-  }, [open]);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/resy-cookies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies: parsed.cookies, localStorage: parsed.localStorage ?? {} }),
+      });
+      const data = await res.json() as { ok: boolean; count?: number; error?: string };
+      if (data.ok) {
+        setSynced(true);
+        setCookieCount(data.count ?? 0);
+      } else {
+        setPasteError(data.error ?? "Sync failed");
+      }
+    } catch (e) {
+      setPasteError(String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   if (!open) return null;
 
@@ -112,62 +107,69 @@ export default function ResyCookieSync({ open, onClose }: Props) {
             {/* Step 1 */}
             <div className="flex items-start gap-3 text-sm">
               <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">1</span>
-              <span className="text-stone-600">Resy opened in a new tab — make sure you're logged in, then come back here.</span>
+              <span className="text-stone-600">Resy opened in a new tab — make sure you&apos;re logged in, then come back here.</span>
             </div>
 
-            {/* Step 2 — bookmarklet drag */}
+            {/* Step 2 — bookmarklet or console */}
             <div className="space-y-2">
               <div className="flex items-start gap-3 text-sm">
                 <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">2</span>
-                <span className="text-stone-600">Drag this button to your bookmarks bar, then click it on the Resy tab:</span>
+                <span className="text-stone-600">On the Resy tab, open the browser Console (F12 → Console) and paste this script:</span>
               </div>
-              <div className="ml-8">
+              <div className="ml-8 space-y-1.5">
+                <div className="relative">
+                  <pre className="bg-stone-50 rounded-lg p-3 text-[9px] font-mono text-stone-600 overflow-x-auto whitespace-pre-wrap break-all leading-relaxed max-h-16">
+                    {SYNC_SCRIPT}
+                  </pre>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(SYNC_SCRIPT);
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 2000);
+                    }}
+                    className="absolute top-2 right-2 text-[10px] bg-white border border-stone-200 rounded px-2 py-1 hover:bg-stone-50 transition-colors"
+                  >
+                    {copied ? "✓" : "Copy"}
+                  </button>
+                </div>
+                <p className="text-[10px] text-stone-400">Or drag the bookmarklet to your bar and click it on the Resy tab:</p>
                 <a
                   ref={bookmarkletRef}
                   href="#"
                   draggable
                   onClick={(e) => e.preventDefault()}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-amber-50 border-2 border-dashed border-amber-300 rounded-xl text-sm font-medium text-charcoal cursor-grab active:cursor-grabbing hover:bg-amber-100 transition-colors select-none"
+                  className="inline-flex items-center gap-2 px-3 py-2 bg-amber-50 border-2 border-dashed border-amber-300 rounded-xl text-xs font-medium text-charcoal cursor-grab active:cursor-grabbing hover:bg-amber-100 transition-colors select-none"
                 >
                   🔗 Sync to HopeYeats
                 </a>
-                <p className="text-[10px] text-stone-400 mt-1.5">Drag → bookmarks bar → go to Resy tab → click it</p>
               </div>
             </div>
 
-            {/* Divider */}
-            <div className="relative">
-              <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-stone-100" /></div>
-              <div className="relative flex justify-center"><span className="bg-white px-2 text-xs text-stone-400">or paste in Console</span></div>
-            </div>
-
-            {/* Console paste */}
+            {/* Step 3 — paste result */}
             <div className="space-y-2">
-              <p className="text-[11px] text-stone-500">Open the Resy tab → F12 → Console tab → paste:</p>
-              <div className="relative">
-                <pre className="bg-stone-50 rounded-lg p-3 text-[9px] font-mono text-stone-600 overflow-x-auto whitespace-pre-wrap break-all leading-relaxed max-h-20">
-                  {SYNC_SCRIPT}
-                </pre>
+              <div className="flex items-start gap-3 text-sm">
+                <span className="w-5 h-5 rounded-full bg-charcoal text-white text-xs flex items-center justify-center font-bold flex-shrink-0 mt-0.5">3</span>
+                <span className="text-stone-600">A dialog will appear on Resy — copy the text and paste it below:</span>
+              </div>
+              <div className="ml-8 space-y-2">
+                <textarea
+                  value={pasteValue}
+                  onChange={(e) => setPasteValue(e.target.value)}
+                  placeholder='Paste the copied text here…'
+                  rows={3}
+                  className="w-full text-[10px] font-mono border border-stone-200 rounded-lg p-2 resize-none focus:outline-none focus:ring-2 focus:ring-charcoal/20 placeholder-stone-300"
+                />
+                {pasteError && (
+                  <p className="text-[11px] text-red-500">{pasteError}</p>
+                )}
                 <button
-                  onClick={() => {
-                    navigator.clipboard.writeText(SYNC_SCRIPT);
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 2000);
-                  }}
-                  className="absolute top-2 right-2 text-[10px] bg-white border border-stone-200 rounded px-2 py-1 hover:bg-stone-50 transition-colors"
+                  onClick={handleSubmit}
+                  disabled={submitting || !pasteValue.trim()}
+                  className="w-full py-2 bg-charcoal text-white rounded-xl text-sm font-medium disabled:opacity-40 hover:bg-charcoal/90 transition-colors"
                 >
-                  {copied ? "✓" : "Copy"}
+                  {submitting ? "Syncing…" : "Sync Cookies"}
                 </button>
               </div>
-            </div>
-
-            {/* Polling indicator */}
-            <div className="flex items-center gap-2 text-sm text-stone-400 pt-1">
-              <svg className="w-4 h-4 animate-spin flex-shrink-0" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
-              </svg>
-              Waiting for sync…
             </div>
           </>
         )}
