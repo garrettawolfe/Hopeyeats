@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 
 import type { Restaurant } from "@/data/restaurants";
 import type { LogLevel } from "@/lib/logger";
@@ -121,8 +121,23 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
   const [scheduleDropTime, setScheduleDropTime] = useState("09:00");
   const [schedulingInProgress, setSchedulingInProgress] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [dateError, setDateError] = useState("");
 
   const [scheduledSnipes, setScheduledSnipes] = useState<ScheduledSnipe[]>([]);
+
+  // Earliest valid dining date across all selected restaurants.
+  // A date is valid only if its drop hasn't already passed (date >= getDropDate).
+  const minValidDate = useMemo(() => {
+    if (selectedIds.size === 0) return "";
+    let latest = "";
+    for (const id of selectedIds) {
+      const r = restaurants.find(x => x.id === id);
+      if (!r?.advanceDays) continue;
+      const dd = getDropDate(r, scheduleDropTime);
+      if (dd && dd > latest) latest = dd;
+    }
+    return latest;
+  }, [selectedIds, restaurants, scheduleDropTime]);
   const [redisAvailable, setRedisAvailable] = useState<boolean | null>(null);
 
   // Auto-derive times from settings windows when dates change (unless user customized)
@@ -139,6 +154,16 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
     const parsed = parseBookingTimeTo24(r?.bookingTime);
     if (parsed) setScheduleDropTime(parsed);
   }, [selectedIds, restaurants]);
+
+  // Remove any dates that are now in the past (drop already happened) when selection changes
+  useEffect(() => {
+    if (!minValidDate) return;
+    setDates(prev => {
+      const valid = prev.filter(d => d >= minValidDate);
+      if (valid.length !== prev.length) setDatesCustomized(valid.length > 0);
+      return valid;
+    });
+  }, [minValidDate]);
 
   // Auto-fill target dates from booking windows whenever selection changes (unless user customized)
   useEffect(() => {
@@ -197,7 +222,13 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
   };
 
   const addDate = (d: string) => {
-    if (d && !dates.includes(d)) {
+    if (!d) return;
+    if (minValidDate && d < minValidDate) {
+      setDateError(`Drop already passed — earliest valid date is ${formatDateShort(minValidDate)}`);
+      return;
+    }
+    setDateError("");
+    if (!dates.includes(d)) {
       setDatesCustomized(true);
       setDates(prev => [...prev, d].sort());
     }
@@ -318,14 +349,30 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
         <div>
           <div className="flex items-center gap-2 mb-2">
             <span className="w-5 h-5 rounded-full bg-charcoal text-white text-[10px] flex items-center justify-center font-bold shrink-0">1</span>
-            <span className="text-sm font-semibold text-charcoal">
-              Which restaurant?
-              {selectedIds.size > 0 && <span className="ml-1.5 text-xs font-normal text-stone-400">{selectedIds.size} selected</span>}
-            </span>
+            <span className="text-sm font-semibold text-charcoal">Which restaurant?</span>
             {selectedIds.size > 0 && (
               <button onClick={clearAllRestaurants} className="ml-auto text-[10px] text-stone-400 hover:text-stone-600 underline">Clear</button>
             )}
           </div>
+
+          {/* Pinned selected-restaurant chips — always visible above the scroll area */}
+          {selectedIds.size > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-2 p-2.5 bg-charcoal/5 border border-charcoal/10 rounded-xl">
+              {Array.from(selectedIds).map(id => {
+                const r = restaurants.find(x => x.id === id);
+                if (!r) return null;
+                const dropDate = getDropDate(r, scheduleDropTime);
+                return (
+                  <span key={id} className="inline-flex items-center gap-1.5 bg-charcoal text-white text-xs font-medium px-2.5 py-1.5 rounded-lg">
+                    <span>{r.name}</span>
+                    {dropDate && <span className="text-white/60 text-[10px]">next: {formatDateShort(dropDate)}</span>}
+                    <button onClick={() => toggleRestaurant(id)} className="text-white/60 hover:text-white leading-none ml-0.5">&times;</button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
           <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
             {resyRestaurants.map(r => {
               const isSelected = selectedIds.has(r.id);
@@ -364,7 +411,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
             <input
               type="date"
               value={dateInput}
-              onChange={(e) => setDateInput(e.target.value)}
+              min={minValidDate || undefined}
+              onChange={(e) => { setDateInput(e.target.value); setDateError(""); }}
               onKeyDown={(e) => { if (e.key === "Enter" && dateInput) addDate(dateInput); }}
               className="flex-1 px-3 py-2 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
             />
@@ -373,6 +421,9 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
               Add
             </button>
           </div>
+          {dateError && (
+            <p className="text-xs text-red-500 mb-1.5">{dateError}</p>
+          )}
           {dates.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {dates.map(d => (
