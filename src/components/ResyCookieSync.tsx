@@ -2,53 +2,61 @@
 
 import { useState, useEffect, useRef } from "react";
 
-// Runs on resy.com: captures cookies + localStorage, extracts auth token, shows
-// a floating overlay with a Copy All button. No fetch() — avoids CSP restrictions.
+// Runs on resy.com: captures cookies + localStorage, then fetches api.resy.com/2/user
+// with credentials to extract the auth token (stored HTTP-only, only accessible server-side).
+// Shows a floating overlay — no fetch() to hopeyeats, so CSP isn't an issue.
 const SYNC_SCRIPT =
   `(function(){` +
   // Capture cookies + localStorage
   `var c=document.cookie,l={};` +
   `try{for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);l[k]=localStorage.getItem(k);}}catch(e){}` +
-  // Extract auth token from localStorage
+  // Overlay builder (called after async token fetch resolves)
+  `function show(t){` +
+  `var p=JSON.stringify({cookies:c,localStorage:l,authToken:t||undefined});` +
+  `var wrap=document.createElement('div');` +
+  `wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2147483647;display:flex;align-items:center;justify-content:center;';` +
+  `var box=document.createElement('div');` +
+  `box.style.cssText='background:#fff;border-radius:12px;padding:20px;width:520px;max-width:92vw;box-shadow:0 8px 32px rgba(0,0,0,.3);font-family:sans-serif;';` +
+  `var sub=t?'Auth token found + cookies captured':'Cookies captured (no token found — connect manually in HopeYeats)';` +
+  `box.innerHTML='<div style="font-weight:700;font-size:15px;margin-bottom:4px">HopeYeats Session Sync</div>' +` +
+  `'<div style="font-size:12px;color:'+(t?'#16a34a':'#78716c')+';margin-bottom:10px">'+sub+' — click Copy All, then paste into HopeYeats</div>';` +
+  `var ta=document.createElement('textarea');` +
+  `ta.value=p;ta.style.cssText='width:100%;height:90px;font-size:9px;font-family:monospace;border:1px solid #ddd;border-radius:6px;padding:8px;box-sizing:border-box;resize:none;';` +
+  `var row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-top:10px;';` +
+  `var btn=document.createElement('button');` +
+  `btn.textContent='Copy All';` +
+  `btn.style.cssText='flex:1;background:#111;color:#fff;border:none;padding:9px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:600;';` +
+  `btn.onclick=function(){ta.select();try{navigator.clipboard.writeText(p).catch(function(){document.execCommand('copy');});}catch(e){document.execCommand('copy');}btn.textContent='Copied!';btn.style.background='#16a34a';};` +
+  `var cl=document.createElement('button');` +
+  `cl.textContent='Close';` +
+  `cl.style.cssText='padding:9px 16px;border:1px solid #ddd;border-radius:7px;cursor:pointer;background:#fff;font-size:13px;';` +
+  `cl.onclick=function(){document.body.removeChild(wrap);};` +
+  `row.appendChild(btn);row.appendChild(cl);box.appendChild(ta);box.appendChild(row);wrap.appendChild(box);document.body.appendChild(wrap);ta.select();` +
+  `}` +
+  // Try localStorage / __NEXT_DATA__ first (sync, fast)
   `var t='';` +
   `try{for(var si=0;si<localStorage.length&&!t;si++){` +
   `var sk=localStorage.key(si),skl=sk.toLowerCase();` +
-  `if(skl.indexOf('auth')!==-1||skl.indexOf('token')!==-1||skl.indexOf('resy')!==-1){` +
+  `if(skl.indexOf('auth')!==-1||skl.indexOf('token')!==-1){` +
   `var sv=localStorage.getItem(sk);if(sv){` +
   `try{var sp=JSON.parse(sv);` +
   `if(typeof sp==='string'&&sp.length>20&&sp.length<2000){t=sp;}` +
   `else if(sp&&sp.token&&typeof sp.token==='string'&&sp.token.length>20){t=sp.token;}` +
   `else if(sp&&sp.authToken&&typeof sp.authToken==='string'){t=sp.authToken;}}` +
-  `catch(xe){if(sv.length>20&&sv.length<2000&&sv.indexOf(' ')===-1){t=sv;}}}}}}catch(e){}` +
-  // Also check __NEXT_DATA__
+  `catch(xe){if(sv.length>20&&sv.length<2000&&sv.indexOf(' ')===-1&&sv.indexOf('{')===−1){t=sv;}}}}}}catch(e){}` +
   `if(!t){try{if(window.__NEXT_DATA__){` +
   `var nm=JSON.stringify(window.__NEXT_DATA__).match(/"(?:auth_?token|x-resy-auth-token)":"([^"]{20,})"/i);` +
   `if(nm)t=nm[1];}}catch(e){}}` +
-  // Build payload
-  `var payload=JSON.stringify({cookies:c,localStorage:l,authToken:t||undefined});` +
-  // Overlay
-  `var wrap=document.createElement('div');` +
-  `wrap.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2147483647;display:flex;align-items:center;justify-content:center;';` +
-  `var box=document.createElement('div');` +
-  `box.style.cssText='background:#fff;border-radius:12px;padding:20px;width:520px;max-width:92vw;box-shadow:0 8px 32px rgba(0,0,0,.3);font-family:sans-serif;';` +
-  `var sub=t?'Auth token found + cookies captured':'Cookies captured (auth token not found)';` +
-  `var col=t?'#16a34a':'#78716c';` +
-  `box.innerHTML='<div style="font-weight:700;font-size:15px;margin-bottom:4px">HopeYeats Session Sync</div>' +` +
-  `'<div style="font-size:12px;color:'+col+';margin-bottom:10px">'+sub+' — click Copy All, then paste into HopeYeats</div>';` +
-  `var ta=document.createElement('textarea');` +
-  `ta.value=payload;ta.style.cssText='width:100%;height:90px;font-size:9px;font-family:monospace;border:1px solid #ddd;border-radius:6px;padding:8px;box-sizing:border-box;resize:none;';` +
-  `var row=document.createElement('div');row.style.cssText='display:flex;gap:8px;margin-top:10px;';` +
-  `var btn=document.createElement('button');` +
-  `btn.textContent='Copy All';` +
-  `btn.style.cssText='flex:1;background:#111;color:#fff;border:none;padding:9px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:600;';` +
-  `btn.onclick=function(){ta.select();try{navigator.clipboard.writeText(payload).catch(function(){document.execCommand('copy');});}catch(e){document.execCommand('copy');}btn.textContent='Copied!';btn.style.background='#16a34a';};` +
-  `var cl=document.createElement('button');` +
-  `cl.textContent='Close';` +
-  `cl.style.cssText='padding:9px 16px;border:1px solid #ddd;border-radius:7px;cursor:pointer;background:#fff;font-size:13px;';` +
-  `cl.onclick=function(){document.body.removeChild(wrap);};` +
-  `row.appendChild(btn);row.appendChild(cl);` +
-  `box.appendChild(ta);box.appendChild(row);` +
-  `wrap.appendChild(box);document.body.appendChild(wrap);ta.select();` +
+  // If found sync, show immediately
+  `if(t){show(t);return;}` +
+  // Async fallback: fetch api.resy.com/2/user with browser session credentials
+  `try{` +
+  `fetch('https://api.resy.com/2/user',{credentials:'include',` +
+  `headers:{'Authorization':'ResyAPI api_key="VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5"','X-Origin':'https://resy.com'}})` +
+  `.then(function(r){return r.ok?r.json():null;})` +
+  `.then(function(d){show(d&&(d.token||d.auth_token||d.authToken||d.Token)||'');})` +
+  `.catch(function(){show('');});` +
+  `}catch(e){show('');}` +
   `})();`;
 
 interface Props {
