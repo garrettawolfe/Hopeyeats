@@ -497,11 +497,12 @@ function HomeInner() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monitoredIds, settings, resyAuth, buildNotificationConfig]);
 
-  // Only start polling when: settings loaded AND Resy auth fully resolved AND authenticated
+  // Start polling as soon as settings are loaded — monitor mode works without auth;
+  // auto-booking is gated inside poll() by checking currentAuth.authenticated
   const resyAuthenticated = resyAuth?.authenticated === true;
   const consecutiveFailsRef = useRef(0);
   useEffect(() => {
-    if (!settings || !resyAuthenticated) return;
+    if (!settings) return;
     if (typeof Notification !== "undefined" && Notification.permission === "default") {
       Notification.requestPermission();
     }
@@ -523,7 +524,7 @@ function HomeInner() {
     scheduleNext();
     return () => { if (intervalRef.current) clearTimeout(intervalRef.current); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings !== null, resyAuthenticated]);
+  }, [settings !== null, resyAuthenticated]); // re-run when auth changes so auto-book activates without page reload
 
   // --- Handlers ---
 
