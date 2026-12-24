@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import ResyCookieSync from "@/components/ResyCookieSync";
+import { restaurants } from "@/data/restaurants";
 export interface DayTimeWindow {
   start: string; // "18:30"
   end: string;   // "21:30"
@@ -135,7 +136,7 @@ interface Props {
   onClose: () => void;
   settings: AppSettings;
   onSettingsChange: (s: AppSettings) => void;
-  resyAuth: { authenticated: boolean; firstName?: string; lastName?: string; authToken?: string } | null;
+  resyAuth: { authenticated: boolean; firstName?: string; lastName?: string; authToken?: string; paymentMethodId?: number | null } | null;
   onResyLogin: (email: string, password: string) => Promise<true | string>;
   onResyTokenAuth: (token: string) => Promise<true | string>;
   onResyLogout: () => void;
@@ -171,12 +172,23 @@ export default function SettingsDrawer({
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [showCookieSync, setShowCookieSync] = useState(false);
   const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
+  const [cfSniperExpanded, setCfSniperExpanded] = useState(false);
+  const [cfNtfyTopic, setCfNtfyTopic] = useState("");
+  const [cfEnabledIds, setCfEnabledIds] = useState<Set<string>>(new Set());
+  const [cfPartySize, setCfPartySize] = useState<Record<string, number>>({});
+  const [cfSyncing, setCfSyncing] = useState(false);
+  const [cfSyncResult, setCfSyncResult] = useState<{ ok?: boolean; error?: string; restaurantCount?: number } | null>(null);
+  const [cfWorkerStatus, setCfWorkerStatus] = useState<{ configured: boolean; hasAuth?: boolean; restaurantCount?: number } | null>(null);
 
   useEffect(() => {
     if (!open) return;
     fetch("/api/resy-cookies")
       .then((r) => r.json())
       .then((d) => setCookieSyncStatus(d))
+      .catch(() => {});
+    fetch("/api/cf-sync")
+      .then((r) => r.json())
+      .then((d) => setCfWorkerStatus(d))
       .catch(() => {});
   }, [open]);
   const [newBlackoutDate, setNewBlackoutDate] = useState("");
@@ -605,6 +617,162 @@ export default function SettingsDrawer({
                 <p className="text-xs text-amber-600 mt-1.5">Connect Resy account above to enable.</p>
               )}
             </div>
+          </section>
+
+          {/* CF Sniper */}
+          <section className="mb-6">
+            <button
+              onClick={() => setCfSniperExpanded(!cfSniperExpanded)}
+              className="w-full flex items-center justify-between mb-2"
+            >
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider">CF Sniper</h3>
+                {cfWorkerStatus?.hasAuth ? (
+                  <span className="text-[10px] bg-emerald-50 text-emerald-600 px-1.5 py-0.5 rounded-full">active</span>
+                ) : (
+                  <span className="text-[10px] bg-stone-100 text-stone-400 px-1.5 py-0.5 rounded-full">not synced</span>
+                )}
+              </div>
+              <svg className={`w-4 h-4 text-stone-400 transition-transform ${cfSniperExpanded ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+              </svg>
+            </button>
+
+            {cfSniperExpanded && (
+              <div className="space-y-3">
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl">
+                  <p className="text-xs text-amber-800 font-medium">Auto-books at exact drop time — no browser required</p>
+                  <p className="text-[10px] text-amber-600 mt-0.5">Runs on Cloudflare&apos;s edge network, bypassing Imperva WAF. Fires every minute, books the instant slots open.</p>
+                </div>
+
+                {!cfWorkerStatus?.configured ? (
+                  <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-500 space-y-1">
+                    <p className="font-medium">Setup required:</p>
+                    <ol className="list-decimal list-inside space-y-1 text-[11px]">
+                      <li>Deploy CF Worker: <code className="bg-stone-200 px-1 rounded">cd cf-worker && npx wrangler deploy</code></li>
+                      <li>Add <code className="bg-stone-200 px-1 rounded">RESY_RELAY_URL</code> to Vercel env vars</li>
+                      <li>Add <code className="bg-stone-200 px-1 rounded">RESY_RELAY_SECRET</code> matching the Worker secret</li>
+                      <li>Redeploy Vercel, then sync below</li>
+                    </ol>
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="text-xs text-stone-500 mb-1 block">ntfy.sh push topic</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. hopeyeats-garrett"
+                        value={cfNtfyTopic}
+                        onChange={(e) => setCfNtfyTopic(e.target.value)}
+                        className="w-full px-3 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
+                      />
+                      <p className="text-[10px] text-stone-400 mt-0.5">Get push notifications when reservations are booked. Subscribe at ntfy.sh/&lt;topic&gt;.</p>
+                    </div>
+
+                    <div>
+                      <label className="text-xs text-stone-500 mb-2 block">Restaurants to auto-snipe at drop time</label>
+                      <div className="space-y-2 max-h-64 overflow-y-auto">
+                        {restaurants
+                          .filter(r => r.reservationMethod === "resy" || r.reservationMethod === "both")
+                          .filter(r => r.resyVenueId)
+                          .map(r => {
+                            const isEnabled = cfEnabledIds.has(r.id);
+                            const ps = cfPartySize[r.id] ?? 2;
+                            return (
+                              <div key={r.id} className={`flex items-center gap-2 p-2 rounded-lg border transition-colors ${isEnabled ? "border-charcoal bg-charcoal/5" : "border-stone-200 bg-stone-50"}`}>
+                                <button
+                                  onClick={() => {
+                                    const next = new Set(cfEnabledIds);
+                                    if (isEnabled) next.delete(r.id); else next.add(r.id);
+                                    setCfEnabledIds(next);
+                                  }}
+                                  className={`w-8 h-4 rounded-full transition-colors shrink-0 ${isEnabled ? "bg-charcoal" : "bg-stone-300"}`}
+                                >
+                                  <div className={`w-3 h-3 rounded-full bg-white mx-0.5 transition-transform ${isEnabled ? "translate-x-4" : "translate-x-0"}`} />
+                                </button>
+                                <div className="flex-1 min-w-0">
+                                  <p className="text-xs font-medium text-charcoal truncate">{r.name}</p>
+                                  <p className="text-[10px] text-stone-400">
+                                    {r.bookingTime ?? "rolling"} · {r.advanceDays}d advance
+                                  </p>
+                                </div>
+                                {isEnabled && (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span className="text-[10px] text-stone-400">party</span>
+                                    {[1,2,3,4].map(n => (
+                                      <button
+                                        key={n}
+                                        onClick={() => setCfPartySize(prev => ({ ...prev, [r.id]: n }))}
+                                        className={`w-5 h-5 rounded text-[10px] font-medium ${ps === n ? "bg-charcoal text-white" : "bg-stone-200 text-stone-500"}`}
+                                      >
+                                        {n}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
+
+                    {cfSyncResult && (
+                      <div className={`p-2 rounded-lg text-xs ${cfSyncResult.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-600"}`}>
+                        {cfSyncResult.ok
+                          ? `Synced ${cfSyncResult.restaurantCount} restaurants to CF Worker`
+                          : cfSyncResult.error}
+                      </div>
+                    )}
+
+                    <button
+                      disabled={cfSyncing || !resyAuth?.authenticated || cfEnabledIds.size === 0}
+                      onClick={async () => {
+                        if (!resyAuth?.authToken) return;
+                        setCfSyncing(true);
+                        setCfSyncResult(null);
+                        const authToken = resyAuth.authToken;
+                        const paymentMethodId = resyAuth.paymentMethodId ?? 0;
+                        const enabledRestaurants = restaurants
+                          .filter(r => cfEnabledIds.has(r.id) && r.resyVenueId)
+                          .map(r => ({
+                            id: r.id,
+                            name: r.name,
+                            resyVenueId: r.resyVenueId!,
+                            advanceDays: r.advanceDays,
+                            bookingTime: r.bookingTime ? r.bookingTime.replace(/\s*(AM|PM)\s*ET.*/i, "").replace(/:00$/, "").trim() : "10:00",
+                            partySize: cfPartySize[r.id] ?? 2,
+                            preferredTimes: [],
+                            enabled: true,
+                          }));
+                        try {
+                          const res = await fetch("/api/cf-sync", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ authToken, paymentMethodId, ntfyTopic: cfNtfyTopic || undefined, restaurants: enabledRestaurants }),
+                          });
+                          const data = await res.json();
+                          setCfSyncResult(data);
+                        } catch (e) {
+                          setCfSyncResult({ error: String(e) });
+                        } finally {
+                          setCfSyncing(false);
+                        }
+                      }}
+                      className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors disabled:opacity-40"
+                    >
+                      {cfSyncing ? "Syncing..." : `Sync ${cfEnabledIds.size} restaurant${cfEnabledIds.size !== 1 ? "s" : ""} to CF Sniper`}
+                    </button>
+
+                    {!resyAuth?.authenticated && (
+                      <p className="text-[10px] text-amber-500">Connect Resy account first.</p>
+                    )}
+                    {cfEnabledIds.size === 0 && resyAuth?.authenticated && (
+                      <p className="text-[10px] text-stone-400">Enable at least one restaurant above.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </section>
 
         </div>

@@ -1,6 +1,22 @@
-name = "resy-notify-relay"
+name = "resy-sniper"
 main = "worker.js"
 compatibility_date = "2024-01-01"
 
-# No KV, Durable Objects, or bindings needed — pure fetch relay
-# Secrets are set via: npx wrangler secret put RELAY_SECRET
+# KV namespace — run: npx wrangler kv namespace create RESY_KV
+# Then replace the placeholder id below with the real one from the output
+[[kv_namespaces]]
+binding = "RESY_KV"
+id = "90e634879f954ab2a43e6a9041fae067"
+
+# Cron: fire every minute — snipe logic only runs at the matching drop time
+[triggers]
+crons = ["* * * * *"]
+
+# Secrets (set via CLI, never stored in this file):
+#   npx wrangler secret put RELAY_SECRET
+#   Value: any strong random string, e.g. openssl rand -hex 32
+#   Also add this value as RESY_RELAY_SECRET in Vercel env vars.
+#
+# Vercel env vars to add after deploy:
+#   RESY_RELAY_URL = https://resy-sniper.<your-subdomain>.workers.dev
+#   RESY_RELAY_SECRET = same value as RELAY_SECRET above

@@ -107,6 +107,7 @@ function HomeInner() {
     firstName?: string;
     lastName?: string;
     authToken?: string;
+    paymentMethodId?: number | null;
   } | null>(null);
 
   const [monitoredIds, setMonitoredIds] = useState<Set<string>>(
