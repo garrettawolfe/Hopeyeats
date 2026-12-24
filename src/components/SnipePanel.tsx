@@ -490,7 +490,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
         {/* Party size + Advanced toggle */}
         <div className="flex items-center gap-3">
           <span className="text-xs text-stone-500 font-medium">Party:</span>
-          {([2, 4] as const).map(size => (
+          {([2, 3, 4] as const).map(size => (
             <button key={size} onClick={() => setSnipePartySize(size)}
               className={`w-9 h-9 rounded-lg text-sm font-semibold transition-colors ${
                 snipePartySize === size ? "bg-charcoal text-white" : "bg-stone-100 text-stone-500 hover:bg-stone-200"

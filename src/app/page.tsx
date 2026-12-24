@@ -131,7 +131,7 @@ function HomeInner() {
   const [filterMode, setFilterMode] = useState<"all" | "available" | "monitored">("all");
   const [cityFilter, setCityFilter] = useState<"all" | "nyc" | "miami" | "hamptons">("all");
   const [mealFilter, setMealFilter] = useState<"all" | "dinner" | "bar" | "brunch">("all");
-  const [activePartySize, setActivePartySize] = useState<2 | 4>(4);
+  const [activePartySize, setActivePartySize] = useState<2 | 3 | 4>(4);
   const [loggedInUser, setLoggedInUser] = useState<string | null>(null);
   const [debugLog, setDebugLog] = useState<LogEntry[]>([]);
   const [showDebugLog, setShowDebugLog] = useState(false);
@@ -191,8 +191,8 @@ function HomeInner() {
     if (s.autoBookIds.length > 0) {
       setAutoBookIds(new Set(s.autoBookIds));
     }
-    if (s.partySize === 2 || s.partySize === 4) {
-      setActivePartySize(s.partySize as 2 | 4);
+    if (s.partySize === 2 || s.partySize === 3 || s.partySize === 4) {
+      setActivePartySize(s.partySize as 2 | 3 | 4);
     }
   }, []);
 
@@ -718,8 +718,8 @@ function HomeInner() {
     const cnt = getFilteredSlots(r.id).length;
     if (filterMode === "available" && cnt === 0) return false;
     if (filterMode === "monitored" && !monitoredIds.has(r.id)) return false;
-    if (cityFilter !== "all" && (r as any).city !== cityFilter) return false;
-    if (mealFilter !== "all" && !(r as any).category?.includes(mealFilter)) return false;
+    if (cityFilter !== "all" && r.city !== cityFilter) return false;
+    if (mealFilter !== "all" && !r.category?.includes(mealFilter)) return false;
     if (search) {
       const q = search.toLowerCase();
       return r.name.toLowerCase().includes(q) || r.neighborhood.toLowerCase().includes(q) || r.cuisine.toLowerCase().includes(q);
@@ -898,13 +898,13 @@ function HomeInner() {
             )}
             <button
               onClick={() => { const all = new Set(resyRestaurants.map((r) => r.id)); setMonitoredIds(all); persistUserState(all, autoBookIds); }}
-              className="text-xs text-stone-400 hover:text-stone-600 underline hidden sm:inline"
+              className="text-xs text-stone-400 hover:text-stone-600 underline"
             >
               All
             </button>
             <button
               onClick={() => { setMonitoredIds(new Set()); setAutoBookIds(new Set()); persistUserState(new Set(), new Set()); }}
-              className="text-xs text-stone-400 hover:text-stone-600 underline hidden sm:inline"
+              className="text-xs text-stone-400 hover:text-stone-600 underline"
             >
               Clear
             </button>
@@ -938,8 +938,8 @@ function HomeInner() {
           </div>
         )}
 
-        {/* Debug Log */}
-        <div className="mb-4">
+        {/* Debug Log — admin only */}
+        {isAdmin && <div className="mb-4">
           <button
             onClick={() => setShowDebugLog(!showDebugLog)}
             className="text-xs text-stone-400 hover:text-stone-600 transition-colors flex items-center gap-1 mb-2"
@@ -968,7 +968,7 @@ function HomeInner() {
               consecutiveFails={consecutiveFails}
             />
           )}
-        </div>
+        </div>}
 
         {/* Auth banner */}
         {!resyAuth?.authenticated && (
@@ -1022,7 +1022,7 @@ function HomeInner() {
           </div>
           <div className="ml-auto flex items-center gap-1.5">
             <span className="text-xs text-stone-400">Party:</span>
-            {([2, 4] as const).map((size) => (
+            {([2, 3, 4] as const).map((size) => (
               <button
                 key={size}
                 onClick={() => {
@@ -1130,7 +1130,7 @@ function HomeInner() {
         )}
 
         <footer className="mt-12 pt-6 border-t border-stone-200 text-center text-[10px] sm:text-xs text-stone-400 pb-4">
-          <p>WolfePack Eats · Monitoring {resyRestaurants.length} restaurants on Resy</p>
+          <p>WolfePack Eats · Monitoring {resyRestaurants.length} restaurants across Resy, OpenTable &amp; SevenRooms</p>
         </footer>
       </main>
 
