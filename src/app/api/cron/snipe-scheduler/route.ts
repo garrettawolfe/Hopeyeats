@@ -14,6 +14,7 @@ import {
 } from "@/lib/resyBooking";
 import { runSnipe, type SnipeOutcome } from "@/lib/snipeRunner";
 import { claimSnipeRun, getSnipe, updateSnipe, type StoredSnipe } from "@/lib/snipeStore";
+import { recordTimerTest } from "@/lib/timerTest";
 import { snipeTargetsFor } from "@/lib/snipeValidation";
 
 export const maxDuration = 300;
@@ -60,10 +61,14 @@ export async function POST(request: Request) {
   }
 
   let snipeId: unknown;
+  let timerTestId: unknown;
   try {
-    snipeId = JSON.parse(bodyText)?.snipeId;
+    ({ snipeId, timerTestId } = JSON.parse(bodyText) ?? {});
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  if (typeof timerTestId === "string" && timerTestId) {
+    return NextResponse.json({ timerTest: await recordTimerTest(timerTestId).catch(() => false) });
   }
   if (typeof snipeId !== "string" || !snipeId) {
     return NextResponse.json({ error: "snipeId required" }, { status: 400 });

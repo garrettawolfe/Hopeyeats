@@ -5,6 +5,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import type { Restaurant } from "@/data/restaurants";
 import { verification } from "@/data/verification";
 import type { LogLevel } from "@/lib/logger";
+import TimerTest from "@/components/TimerTest";
 import { apiFetch } from "@/lib/clientApi";
 import { diningDateForNextDrop, parseBookingTimeTo24, weekdayName } from "@/lib/nyTime";
 
@@ -616,6 +617,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
           </button>
         )}
         {scheduleError && <p role="alert" className="text-sm text-red-600">{scheduleError}</p>}
+
+        <TimerTest />
 
         {/* Scheduled snipes list */}
         {scheduledSnipes.length > 0 && (

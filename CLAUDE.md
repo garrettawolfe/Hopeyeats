@@ -97,6 +97,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `resy-notify` | Place Resy Notify requests; per-user log |
 | `scheduled-snipes` | Create / list / cancel snipes |
 | `cron/snipe-scheduler` | QStash callback ~45 s before the drop: claims the run, waits for the drop, runs `runSnipe` |
+| `timer-test` | "Test the timer" on the Snipe tab: a real delayed QStash call to the snipe callback that books nothing |
 | `opentable-monitor`, `sevenrooms-monitor` | External availability with explicit `status` per restaurant |
 | `resy-cookies`, `ot-cookies` | Optional per-user cookie sync |
 | `watch` | Background alerts: status, on/update, off, test push |

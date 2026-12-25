@@ -314,6 +314,41 @@ describe("POST /api/scheduled-snipes", () => {
   });
 });
 
+describe("timer test", () => {
+  const as = (user: string, method: string, query = "") =>
+    new Request(`https://eats.example.com/api/timer-test${query}`, { method, headers: { host: "eats.example.com", cookie: cookieFor(user) } });
+  const callback = async (body: unknown) => {
+    const { POST } = await import("../app/api/cron/snipe-scheduler/route");
+    return POST(new Request("https://eats.example.com/api/cron/snipe-scheduler", { method: "POST", body: JSON.stringify(body) }));
+  };
+
+  it("uses the same callback as a snipe, reports arrival once, only to its owner, and books nothing", async () => {
+    const route = await import("../app/api/timer-test/route");
+    const { id } = await (await route.POST(as("hope", "POST"))).json();
+    const sent = publishJSON.mock.calls[0][0];
+    expect(sent).toMatchObject({ url: "https://eats.example.com/api/cron/snipe-scheduler", body: { timerTestId: id }, retries: 0 });
+    expect(await (await route.GET(as("hope", "GET", `?id=${id}`))).json()).toMatchObject({ arrived: false });
+
+    signatureValid = false;
+    expect((await callback(sent.body)).status).toBe(401);
+    signatureValid = true;
+    expect(await (await callback(sent.body)).json()).toEqual({ timerTest: true });
+    expect(await (await callback(sent.body)).json()).toEqual({ timerTest: false });
+    expect(await (await route.GET(as("hope", "GET", `?id=${id}`))).json()).toMatchObject({ arrived: true, lateMs: expect.any(Number) });
+    expect((await route.GET(as("someone", "GET", `?id=${id}`))).status).toBe(404);
+    expect(bookReservation).not.toHaveBeenCalled();
+    expect(validateResyToken).not.toHaveBeenCalled();
+  });
+
+  it("says so when the scheduler refuses", async () => {
+    publishJSON.mockRejectedValueOnce(new Error("bad token"));
+    const route = await import("../app/api/timer-test/route");
+    const res = await route.POST(as("hope", "POST"));
+    expect(res.status).toBe(502);
+    expect((await res.json()).error).toMatch(/would not fire/);
+  });
+});
+
 describe("POST /api/cron/snipe-scheduler", () => {
   const cronRequest = (body: unknown) =>
     new Request("https://eats.example.com/api/cron/snipe-scheduler", {
