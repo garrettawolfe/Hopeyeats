@@ -632,46 +632,15 @@ function HomeInner() {
         return;
       }
 
-      // SevenRooms: book as guest via API
+      // SevenRooms: open pre-filled booking widget (their API requires a session token
+      // fetched client-side, so we deep-link to their reservation widget instead)
       if (slot.platform === "sevenrooms") {
-        if (!settings?.guestFirstName || !settings?.guestEmail) {
-          addToast("Add your name & email in Settings → Guest Info to book SevenRooms", "error", 7000);
-          setBookingInProgress(null);
-          return;
-        }
-        const res = await fetch("/api/sevenrooms-book", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            venueId: slot.sevenRoomsVenueId,
-            date: slot.date,
-            time: slot.time,
-            partySize: settings?.partySize ?? 4,
-            firstName: settings.guestFirstName,
-            lastName: settings.guestLastName,
-            email: settings.guestEmail,
-            phone: settings.guestPhone,
-            restaurantName: slot.venueName,
-          }),
-        });
-        const data = await res.json();
-        const log: BookingLog = {
-          id: slot.id,
-          restaurantName: slot.venueName,
-          date: slot.date,
-          time: slot.time,
-          partySize: settings?.partySize ?? 4,
-          status: data.success ? "success" : "failed",
-          error: data.error,
-          timestamp: new Date().toISOString(),
-        };
-        setBookingLog((prev) => [log, ...prev].slice(0, 50));
-        if (data.success) {
-          addToast(`Booked ${slot.venueName} — ${slot.date} at ${slot.time}`, "success", 8000);
-        } else {
-          addToast(`SevenRooms booking failed: ${data.error ?? "Unknown error"}`, "error", 6000);
-        }
+        const venueId = slot.sevenRoomsVenueId ?? slot.restaurantId;
+        const url = `https://www.sevenrooms.com/explore/${venueId}/reservations/create/search` +
+          `?party_size=${settings?.partySize ?? 4}&date=${slot.date}&time=${slot.time}:00`;
+        window.open(url, "_blank");
         setBookingInProgress(null);
+        addToast(`Opening SevenRooms for ${slot.venueName}…`, "info", 4000);
         return;
       }
 
