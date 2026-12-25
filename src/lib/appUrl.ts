@@ -65,9 +65,14 @@ export function isSafeOutboundUrl(raw: unknown): boolean {
     return false;
   }
   if (url.protocol !== "https:") return false;
-  const host = url.hostname.toLowerCase();
-  if (isLocalHost(host) || host.endsWith(".internal") || host.endsWith(".railway.internal")) return false;
-  if (/^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(host)) return false;
+  // A trailing dot is the same host; strip it so "localhost." cannot slip through.
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host.includes(".")) return false; // single-label names are internal
+  if (isLocalHost(host) || host.endsWith(".internal") || host.endsWith(".local") || host.endsWith(".localhost")) return false;
+  if (url.username || url.password) return false;
+  // Private, loopback, link-local and carrier-grade NAT ranges; any other bare IP is refused too.
+  if (/^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host)) return false;
+  if (/^\d+(\.\d+){0,3}$/.test(host) || /^0x/i.test(host)) return false;
   if (host.startsWith("[")) return false; // IPv6 literals
   return true;
 }

@@ -207,10 +207,11 @@ describe("runSnipe", () => {
     expect(out.booked).toBe(false);
     expect(out.uncertain).toBe(true);
     expect(w.calls.book).toHaveLength(1);
-    expect(out.summary).toMatch(/Check Resy/);
+    expect(out.summary).toMatch(/check Resy/i);
   });
 
-  it("after an unclear response that Resy confirms did NOT book, safely tries the next slot", async () => {
+  it("after an unclear response it never books a second table, even if the reservation list does not show the first", async () => {
+    // Resy's list can lag behind a booking, so "not listed" is not proof.
     let n = 0;
     const w = makeWorld({
       findResult: FOUND,
@@ -218,9 +219,65 @@ describe("runSnipe", () => {
       bookOutcome: () => (n++ === 0 ? { success: false, uncertain: true, error: "502" } : { success: true, reservationId: "R2" }),
     });
     const out = await runSnipe(params(w), depsFor(w));
-    expect(out.booked).toBe(true);
-    expect(w.calls.book).toHaveLength(2);
-    expect(w.calls.reservations).toBeGreaterThanOrEqual(2);
+    expect(out.booked).toBe(false);
+    expect(out.uncertain).toBe(true);
+    expect(w.calls.book).toHaveLength(1);
+  });
+
+  it("does not run at all when existing reservations cannot be read before the drop", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]], reservationsKnown: false });
+    const out = await runSnipe(params(w), depsFor(w));
+    expect(out.booked).toBe(false);
+    expect(w.calls.find).toBe(0);
+    expect(w.calls.book).toHaveLength(0);
+    expect(out.summary).toMatch(/could not be read/);
+    expect(w.calls.reservations).toBeGreaterThanOrEqual(2); // it retried first
+  });
+
+  it("re-reads reservations just before booking and stops if the evening was taken meanwhile", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]] });
+    const d = depsFor(w);
+    const base = d.reservations;
+    d.reservations = async (t, fresh) => {
+      // Empty at the pre-drop check; by the time a table shows up, another system has booked dinner.
+      if (w.calls.find > 0) w.reservations = [{ reservationId: "z", venue: "Misi", venueId: 3015, date: "2026-02-13", time: "20:00", partySize: 2 }];
+      return base(t, fresh);
+    };
+    const out = await runSnipe(params(w), d);
+    expect(out.booked).toBe(false);
+    expect(w.calls.book).toHaveLength(0);
+    expect(out.summary).toMatch(/booked elsewhere/);
+  });
+
+  it("stops without booking if reservations become unreadable just before booking", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]] });
+    const d = depsFor(w);
+    const base = d.reservations;
+    d.reservations = async (t, fresh) => {
+      if (w.calls.find > 0) w.reservationsKnown = false;
+      return base(t, fresh);
+    };
+    const out = await runSnipe(params(w), d);
+    expect(out.booked).toBe(false);
+    expect(w.calls.book).toHaveLength(0);
+  });
+
+  it("does not book a date another snipe has claimed for the same account", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]] });
+    const d = depsFor(w);
+    d.claimDate = async () => false;
+    const out = await runSnipe(params(w), d);
+    expect(out.booked).toBe(false);
+    expect(w.calls.book).toHaveLength(0);
+    expect(out.summary).toMatch(/another snipe/);
+  });
+
+  it("checks for cancellation right after the pre-drop wait", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]], cancelled: true });
+    const out = await runSnipe(params(w, { startAtMs: w.clock + 30_000, deadlineMs: w.clock + 60_000 }), depsFor(w));
+    expect(w.calls.find).toBe(0);
+    expect(w.calls.book).toHaveLength(0);
+    expect(out.summary).toMatch(/cancelled/);
   });
 
   it("books at most one table across several restaurants and dates", async () => {

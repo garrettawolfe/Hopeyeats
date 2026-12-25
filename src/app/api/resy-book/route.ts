@@ -11,7 +11,7 @@ import {
   prefetchPaymentMethod,
 } from "@/lib/resyBooking";
 
-/** Bookings in flight, keyed by account + slot, so a double click cannot book twice. */
+/** Accounts with an interactive booking in flight, so a double click (or two tabs) cannot book twice. */
 const inFlight = new Set<string>();
 
 /**
@@ -51,10 +51,11 @@ export async function POST(request: Request) {
     }
     console.log("[Book] START", { restaurant: restaurantName, date, time, partySize });
 
-    lockKey = createHash("sha256").update(`${authToken}|${configToken}`).digest("hex");
+    // One interactive booking at a time per Resy account.
+    lockKey = createHash("sha256").update(authToken).digest("hex");
     if (inFlight.has(lockKey)) {
       lockKey = null;
-      return NextResponse.json({ error: "This booking is already in progress" }, { status: 409 });
+      return NextResponse.json({ error: "Another booking for this Resy account is already in progress" }, { status: 409 });
     }
     inFlight.add(lockKey);
 
@@ -67,7 +68,7 @@ export async function POST(request: Request) {
     }
 
     if (!skipConflictCheck && time) {
-      const lookup = await lookupExistingReservations(authToken);
+      const lookup = await lookupExistingReservations(authToken, { fresh: true });
       const conflicting = findMealConflict(lookup.reservations, date, time);
       if (conflicting) {
         return NextResponse.json(

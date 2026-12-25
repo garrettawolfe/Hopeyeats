@@ -283,6 +283,7 @@ export async function POST(request: Request) {
       const TIME_BUDGET_MS = 100_000;
       let processedCount = 0;
       let consecutiveRefusedBatches = 0;
+      let autoBookHalted = false;
 
       resetConsecutiveErrors();
       resetPollDiagnostics();
@@ -356,6 +357,7 @@ export async function POST(request: Request) {
             const diff = updateSnapshot(monitorState, restaurant, check.slots, {
               complete: check.status === "ok" && check.moreAvailableDates.length === 0,
               authoritativeDates: check.authoritativeDates,
+              unopenedDates: check.moreAvailableDates,
             });
             const snapshot = monitorState.snapshots.get(restaurant.id)!;
             // Slots remembered for dates we did not open this poll are only "last known";
@@ -411,7 +413,9 @@ export async function POST(request: Request) {
             if (candidates.length === 0) continue;
 
             // Unattended booking needs to KNOW what the account already holds.
-            const lookup = await lookupExistingReservations(autoBook.authToken);
+            if (autoBookHalted) continue;
+            // Always Resy's current answer, never a cached one: the user may have booked elsewhere.
+            const lookup = await lookupExistingReservations(autoBook.authToken, { fresh: true });
             if (!lookup.known) {
               await write({
                 type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
@@ -466,6 +470,8 @@ export async function POST(request: Request) {
                 lastError = `No clear answer from Resy (${lastError}). The table MAY be booked — check Resy. Auto-book paused for this restaurant.`;
                 // Never try another slot while the outcome of this one is unknown.
                 await write({ type: "autobook_done", restaurantId: serialized.restaurant.id, restaurant: serialized.restaurant.name, date: slot.date, time: slot.time, uncertain: true });
+                // ...and nothing else is auto-booked in this poll either.
+                autoBookHalted = true;
                 break;
               }
             }

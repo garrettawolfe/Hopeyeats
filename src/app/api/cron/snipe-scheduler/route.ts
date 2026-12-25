@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getPublicAppUrl } from "@/lib/appUrl";
+import { createHash } from "node:crypto";
 import { openSecret } from "@/lib/auth";
 import { sendNtfyMessage } from "@/lib/notifications";
 import { verifyQStashSignature } from "@/lib/qstash";
@@ -9,10 +10,10 @@ import {
   getSlotDetails,
   invalidateReservationCache,
   lookupExistingReservations,
-  prefetchPaymentMethod,
+  validateResyToken,
 } from "@/lib/resyBooking";
 import { runSnipe, type SnipeOutcome } from "@/lib/snipeRunner";
-import { claimSnipeRun, getSnipe, updateSnipe, type StoredSnipe } from "@/lib/snipeStore";
+import { claimBookingDate, claimSnipeRun, getSnipe, updateSnipe, type StoredSnipe } from "@/lib/snipeStore";
 import { snipeTargetsFor } from "@/lib/snipeValidation";
 
 export const maxDuration = 300;
@@ -84,7 +85,14 @@ export async function POST(request: Request) {
   const lateMs = Date.now() - dropAtMs;
   console.log(`[Cron] START snipe=${snipeId} restaurants=${snipe.restaurantIds.length} dates=${snipe.dates.length} window=${snipe.snipeWindowSeconds}s T${lateMs >= 0 ? "+" : ""}${Math.round(lateMs / 1000)}s`);
 
-  await updateSnipe(snipeId, { status: "running", startedAt: new Date().toISOString() });
+  // If the record vanished between the read and now, the snipe was cancelled.
+  let stillThere = false;
+  try {
+    stillThere = await updateSnipe(snipeId, { status: "running", startedAt: new Date().toISOString() });
+  } catch (err) {
+    console.error("[Cron] storage error marking run:", err instanceof Error ? err.message : err);
+  }
+  if (!stillThere) return NextResponse.json({ skipped: "cancelled, or storage unavailable — not run" });
 
   const fail = async (result: string, notify = true) => {
     console.log(`[Cron] DONE snipe=${snipeId} — ${result}`);
@@ -111,10 +119,26 @@ export async function POST(request: Request) {
     }));
     if (targets.length === 0) return await fail("Not run — none of the restaurants has a known Resy venue id.");
 
-    const paymentMethodId = await prefetchPaymentMethod(authToken);
-    if (!paymentMethodId) {
-      return await fail("Not run — Resy rejected the saved login or the account has no payment method. Reconnect Resy and schedule again.");
+    // Confirm the login and card. A transient refusal is retried until shortly
+    // before the drop; only Resy's explicit "invalid" ends the run early.
+    let paymentMethodId: number | null = null;
+    let authProblem = "Resy could not be reached to confirm the saved login";
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const resy = await validateResyToken(authToken);
+      if (!("error" in resy)) {
+        if (resy.paymentMethodId == null) return await fail("Not run — the Resy account has no payment method on file.");
+        paymentMethodId = resy.paymentMethodId;
+        break;
+      }
+      if (resy.invalid) return await fail("Not run — Resy says the saved login has expired. Reconnect Resy and schedule again.");
+      authProblem = resy.error;
+      if (Date.now() > dropAtMs - 5000) break;
+      await new Promise((resolve) => setTimeout(resolve, 3000));
     }
+    if (paymentMethodId === null) {
+      return await fail(`Not run — could not confirm the Resy login before the drop (${authProblem}).`);
+    }
+    const accountKey = createHash("sha256").update(authToken).digest("hex").slice(0, 32);
 
     await warmUpImperva().catch(() => {});
     resetConsecutiveErrors();
@@ -133,14 +157,12 @@ export async function POST(request: Request) {
         deadlineMs: Math.max(dropAtMs, Date.now()) + snipe.snipeWindowSeconds * 1000,
       },
       {
-        find: (venueId, date, partySize, token) => findAvailabilityDetailed(venueId, date, partySize, token, undefined, { minGapMs: 0 }),
+        find: (venueId, date, partySize, token) => findAvailabilityDetailed(venueId, date, partySize, token, undefined, { minGapMs: 0, ignoreBackoff: true }),
         parse: (result, target, partySize) => parseSlots(result.data, target.resyVenueId, target.name, target.resyUrl, partySize),
         details: getSlotDetails,
         book: bookReservation,
-        reservations: (token, fresh) => {
-          if (fresh) invalidateReservationCache(token);
-          return lookupExistingReservations(token);
-        },
+        reservations: (token, fresh) => lookupExistingReservations(token, { fresh }),
+        claimDate: (date) => claimBookingDate(accountKey, date).catch(() => false),
         now: () => Date.now(),
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         shouldAbort: async () => (await getSnipe(snipeId as string).catch(() => snipe)) === null,

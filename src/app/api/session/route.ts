@@ -53,6 +53,10 @@ export async function POST(request: Request) {
     );
   }
 
+  // Count the attempt before the first await, so a burst of parallel guesses
+  // cannot all pass the check above. A successful login clears it again.
+  recordLoginFailure(ip);
+
   const body = (await request.json().catch(() => null)) as { name?: unknown; password?: unknown } | null;
   const name = sanitizeUserName(body?.name);
   if (!name) {
@@ -60,7 +64,6 @@ export async function POST(request: Request) {
   }
 
   if (!passwordMatches(body?.password, config)) {
-    recordLoginFailure(ip);
     await new Promise((resolve) => setTimeout(resolve, 400));
     return NextResponse.json({ error: "Incorrect password.", code: "bad_password" }, { status: 401, headers: NO_STORE });
   }

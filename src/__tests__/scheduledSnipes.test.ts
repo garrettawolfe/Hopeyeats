@@ -398,7 +398,7 @@ describe("POST /api/cron/snipe-scheduler", () => {
 
   it("records an honest failure when the saved login no longer works", async () => {
     const id = await scheduleOne(1600);
-    prefetchPaymentMethod.mockResolvedValueOnce(null);
+    validateResyToken.mockResolvedValue({ error: "expired", invalid: true });
     const { POST } = await import("../app/api/cron/snipe-scheduler/route");
     await POST(cronRequest({ snipeId: id }));
     const s = await getSnipe(id);
@@ -406,6 +406,44 @@ describe("POST /api/cron/snipe-scheduler", () => {
     expect(s?.result).toMatch(/Reconnect Resy/);
     expect(bookReservation).not.toHaveBeenCalled();
   });
+
+  it("a transient failure to confirm the login is not reported as an expired login, and nothing is booked", async () => {
+    const id = await scheduleOne(300);
+    validateResyToken.mockResolvedValue({ error: "HTTP 403", invalid: false });
+    const { POST } = await import("../app/api/cron/snipe-scheduler/route");
+    await POST(cronRequest({ snipeId: id }));
+    const s = await getSnipe(id);
+    expect(s?.status).toBe("failed");
+    expect(s?.result).toMatch(/could not confirm the Resy login/);
+    expect(s?.result).not.toMatch(/expired/);
+    expect(bookReservation).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("does not run when the account's reservations cannot be read", async () => {
+    const id = await scheduleOne(200);
+    lookupExistingReservations.mockResolvedValue({ reservations: [], known: false });
+    findAvailabilityDetailed.mockResolvedValue(slotResult(validBody().dates[0], "19:00"));
+    const { POST } = await import("../app/api/cron/snipe-scheduler/route");
+    await POST(cronRequest({ snipeId: id }));
+    expect(bookReservation).not.toHaveBeenCalled();
+    expect((await getSnipe(id))?.result).toMatch(/could not be read/);
+  }, 20_000);
+
+  it("two snipes for the same account and evening cannot both book", async () => {
+    const a = await scheduleOne(1200);
+    const b = await scheduleOne(1200);
+    findAvailabilityDetailed.mockResolvedValue(slotResult(validBody().dates[0], "19:00"));
+    // Each run sees an empty reservation list (the other has not finished yet).
+    bookReservation.mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      return { success: true, reservationId: "R" };
+    });
+    const { POST } = await import("../app/api/cron/snipe-scheduler/route");
+    await Promise.all([POST(cronRequest({ snipeId: a })), POST(cronRequest({ snipeId: b }))]);
+    expect(bookReservation).toHaveBeenCalledTimes(1);
+    const results = [(await getSnipe(a))?.status, (await getSnipe(b))?.status].sort();
+    expect(results).toEqual(["completed", "failed"]);
+  }, 20_000);
 
   it("records a block as a block when Resy refuses every check", async () => {
     const id = await scheduleOne(100);

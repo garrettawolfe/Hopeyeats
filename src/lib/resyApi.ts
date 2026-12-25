@@ -581,9 +581,9 @@ export async function findAvailabilityDetailed(
   partySize: number = 2,
   authToken?: string,
   venueName?: string,
-  options: { minGapMs?: number } = {},
+  options: { minGapMs?: number; /** time-critical callers (a snipe) are not held back by the shared polling backoff */ ignoreBackoff?: boolean } = {},
 ): Promise<FindResult> {
-  if (isBackedOff()) {
+  if (!options.ignoreBackoff && isBackedOff()) {
     return { ok: false, reason: "rate_limited" };
   }
 
@@ -637,10 +637,12 @@ export async function findAvailabilityDetailed(
 
   if (response.status === 429) {
     rateLimitState.total429s++;
-    rateLimitState.consecutiveErrors++;
-    const backoff = calculateBackoff();
-    rateLimitState.backoffUntil = Date.now() + backoff;
-    console.warn(`[Resy] 429 — backing off ${Math.round(backoff / 1000)}s`);
+    if (!options.ignoreBackoff) {
+      rateLimitState.consecutiveErrors++;
+      const backoff = calculateBackoff();
+      rateLimitState.backoffUntil = Date.now() + backoff;
+      console.warn(`[Resy] 429 — backing off ${Math.round(backoff / 1000)}s`);
+    }
     return { ok: false, reason: "rate_limited", status: 429 };
   }
 

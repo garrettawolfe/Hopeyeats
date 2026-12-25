@@ -44,6 +44,10 @@ const DEFAULT_SUBREQUEST_BUDGET = 45; // Workers Free allows 50 subrequests per 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Every Resy call has a hard timeout so one slow response cannot push a tick into the next minute. */
+const FETCH_TIMEOUT_MS = 6000;
+const timeout = () => AbortSignal.timeout(FETCH_TIMEOUT_MS);
+
 // ─── Resy API ─────────────────────────────────────────────────────────────────
 
 function resyHeaders(authToken, { booking = false, json = false } = {}) {
@@ -68,6 +72,7 @@ async function findSlots(venueId, date, partySize, authToken) {
   try {
     const res = await fetch(`${RESY_API_BASE}/4/find`, {
       method: "POST",
+      signal: timeout(),
       headers: resyHeaders(authToken, { json: true }),
       body: JSON.stringify({ venue_id: venueId, day: date, party_size: partySize, lat: 0, long: 0 }),
     });
@@ -95,6 +100,7 @@ async function getBookToken(configToken, date, partySize, authToken) {
     // /3/details takes JSON (a form-encoded body is answered with 415).
     const res = await fetch(`${RESY_API_BASE}/3/details`, {
       method: "POST",
+      signal: timeout(),
       headers: resyHeaders(authToken, { booking: true, json: true }),
       body: JSON.stringify({ config_id: configToken, day: date, party_size: partySize }),
     });
@@ -111,6 +117,7 @@ async function bookSlot(bookToken, paymentMethodId, authToken) {
   try {
     const res = await fetch(`${RESY_API_BASE}/3/book`, {
       method: "POST",
+      signal: AbortSignal.timeout(12000),
       headers: resyHeaders(authToken, { booking: true }),
       body: new URLSearchParams({
         book_token: bookToken,
@@ -131,7 +138,7 @@ async function bookSlot(bookToken, paymentMethodId, authToken) {
 /** → { known: true, reservations } | { known: false } */
 async function fetchReservations(authToken) {
   try {
-    const res = await fetch(`${RESY_API_BASE}/3/user/reservations`, { headers: resyHeaders(authToken) });
+    const res = await fetch(`${RESY_API_BASE}/3/user/reservations`, { headers: resyHeaders(authToken), signal: timeout() });
     if (!res.ok) return { known: false, status: res.status };
     return { known: true, reservations: parseReservations(await res.json()) };
   } catch {
@@ -147,13 +154,15 @@ async function fetchReservations(authToken) {
  * snipes in this same invocation; it is updated synchronously before the
  * booking request goes out so two snipes can never both take the same evening.
  */
-async function snipe({ restaurant, targetDate, window, authToken, paymentMethodId, plan, shared }) {
+async function snipe({ restaurant, targetDate, window, authToken, paymentMethodId, plan, shared, deadline }) {
   const base = { restaurantName: restaurant.name, venueId: restaurant.resyVenueId, date: targetDate, partySize: restaurant.partySize };
   let polls = 0, refused = 0, seen = 0, inWindow = 0;
 
   for (let i = 0; i < plan.pollsEach; i++) {
+    // Hard wall-clock stop: this tick must be finished well before the next one starts.
+    if (Date.now() >= deadline) break;
     // Keep enough budget in hand to finish a hold + booking once a table shows up.
-    if (shared.budgetLeft < 3) break;
+    if (shared.budgetLeft < 4) break;
     shared.budgetLeft--;
     polls++;
     const found = await findSlots(restaurant.resyVenueId, targetDate, restaurant.partySize, authToken);
@@ -168,9 +177,18 @@ async function snipe({ restaurant, targetDate, window, authToken, paymentMethodI
         const conflict = bookingConflict(shared.taken, restaurant.resyVenueId, targetDate, slot.time);
         if (conflict) return { ...base, success: false, polls, reason: `skipped — ${conflict}` };
 
-        if (shared.budgetLeft < 2) break;
-        shared.budgetLeft--;
-        const bookToken = await getBookToken(slot.configToken, targetDate, restaurant.partySize, authToken);
+        if (shared.budgetLeft < 3 || Date.now() >= deadline) break;
+        shared.budgetLeft -= 2;
+        // Hold the table and, at the same time, ask Resy again what the account
+        // holds: another system (a scheduled snipe, the user) may have booked
+        // since this tick started.
+        const [bookToken, fresh] = await Promise.all([
+          getBookToken(slot.configToken, targetDate, restaurant.partySize, authToken),
+          fetchReservations(authToken),
+        ]);
+        if (!fresh.known) return { ...base, success: false, polls, reason: "existing reservations could not be re-read just before booking — nothing booked" };
+        const elsewhere = bookingConflict(fresh.reservations, restaurant.resyVenueId, targetDate, slot.time);
+        if (elsewhere) return { ...base, success: false, polls, reason: `skipped — ${elsewhere}` };
         if (!bookToken) continue;
         shared.budgetLeft--;
 
@@ -184,7 +202,7 @@ async function snipe({ restaurant, targetDate, window, authToken, paymentMethodI
         const result = await bookSlot(bookToken, paymentMethodId, authToken);
 
         if (result.outcome === "booked") {
-          return { ...base, success: true, time: slot.time, polls, rsvpId: result.id };
+          return { ...base, success: true, time: slot.time, polls };
         }
         if (result.outcome === "unknown") {
           // Leave the hold in place: we must assume it may have gone through.
@@ -270,7 +288,10 @@ async function handleCron(env, now = new Date()) {
       logEntries.push({ type: "skipped", restaurantName: restaurant.name, date: targetDate, reason: "not a preferred day, blacked out, or no time window set for that weekday" });
       continue;
     }
-    due.push({ restaurant, targetDate, window, doneKey });
+    // Best-effort guard against a slow earlier tick still working on this date.
+    const runningKey = `running:${restaurant.resyVenueId}:${targetDate}`;
+    if (await env.RESY_KV.get(runningKey).catch(() => null)) continue;
+    due.push({ restaurant, targetDate, window, doneKey, runningKey });
   }
 
   if (due.length === 0) {
@@ -291,6 +312,8 @@ async function handleCron(env, now = new Date()) {
   const budget = Number(env.SUBREQUEST_BUDGET) > 0 ? Number(env.SUBREQUEST_BUDGET) : DEFAULT_SUBREQUEST_BUDGET;
   const plan = planPolling(due.length, budget, SNIPE_DURATION_MS);
   const shared = { taken: [...lookup.reservations], budgetLeft: budget - 1 /* reservations lookup */ - 1 /* ntfy */ };
+  const deadline = Date.now() + SNIPE_DURATION_MS;
+  await Promise.all(due.map((d) => env.RESY_KV.put(d.runningKey, "1", { expirationTtl: 60 }).catch(() => {})));
 
   const results = await Promise.all(due.map(async (d) => {
     const pre = shared.taken.find((r) => r.venueId === d.restaurant.resyVenueId && r.date === d.targetDate);
@@ -301,9 +324,12 @@ async function handleCron(env, now = new Date()) {
     if (plan.pollsEach === 0) {
       return { d, result: { restaurantName: d.restaurant.name, date: d.targetDate, success: false, reason: `too many restaurants drop at once for this Worker's subrequest budget (${budget})` } };
     }
-    const result = await snipe({ ...d, authToken, paymentMethodId, plan, shared });
+    const result = await snipe({ ...d, authToken, paymentMethodId, plan, shared, deadline });
     return { d, result };
   }));
+
+  // The tick is over: release the in-progress markers (they also expire on their own).
+  await Promise.all(due.map((d) => env.RESY_KV.delete(d.runningKey).catch(() => {})));
 
   for (const item of results) {
     if (!item) continue;

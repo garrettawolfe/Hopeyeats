@@ -338,6 +338,44 @@ describe("worker cron", () => {
     expect(fetchMock.mock.calls.length).toBeGreaterThan(10);
   });
 
+  it("re-checks reservations just before booking and backs off if another system booked that evening", async () => {
+    await env.RESY_KV.put("config", JSON.stringify(config()));
+    const original = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    let lookups = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith("/3/user/reservations") && ++lookups > 1) {
+        // Between the start of the tick and the booking, a scheduled snipe took dinner elsewhere.
+        return new Response(JSON.stringify({ reservations: [{ venue: { id: { resy: 6194 } }, when: `${TARGET} 20:00:00` }] }), { status: 200 });
+      }
+      return original(url, init);
+    });
+    await runCron();
+    expect(booked).toHaveLength(0);
+    expect(log()[0].reason).toMatch(/already have a dinner reservation/);
+  });
+
+  it("a tick stops at its wall-clock deadline even when Resy is slow, and skips a date another tick is working on", async () => {
+    slotsByVenue[418] = [];
+    await env.RESY_KV.put("config", JSON.stringify(config()));
+    const original = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      await new Promise((r) => setTimeout(r, 5000)); // every Resy call takes 5 s
+      return original(url, init);
+    });
+    const started = Date.now();
+    const first = handleCron(env, DROP_NOW);
+    await vi.advanceTimersByTimeAsync(8000);
+    // The next minute's tick starts while the first is still running: it must not join in.
+    const callsBefore = fetchMock.mock.calls.length;
+    const second = handleCron(env, utc("2026-01-16T15:01:20Z"));
+    await vi.advanceTimersByTimeAsync(2000);
+    await second;
+    expect(fetchMock.mock.calls.length - callsBefore).toBeLessThanOrEqual(1);
+    await vi.runAllTimersAsync();
+    await first;
+    expect(Date.now() - started).toBeLessThan(45_000);
+  });
+
   it("after an unclear booking response it stops and never retries that date", async () => {
     await env.RESY_KV.put("config", JSON.stringify(config()));
     const original = fetchMock.getMockImplementation() as (url: string, init?: RequestInit) => Promise<Response>;

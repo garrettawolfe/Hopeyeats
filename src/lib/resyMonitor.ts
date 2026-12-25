@@ -31,6 +31,8 @@ export interface MonitorSnapshot {
   slotIds: Set<string>;
   slots: Map<string, AvailabilitySlot>;
   checkedAt: string;
+  /** dates known to have tables whose slots were not loaded at this check */
+  unopenedDates?: Set<string>;
 }
 
 // ─── Monitor State ───────────────────────────────────────────────────────────
@@ -90,6 +92,11 @@ export interface UpdateOptions {
    * on these dates are replaced; slots on other dates are kept as last known.
    */
   authoritativeDates?: string[];
+  /**
+   * Dates that have tables but were not opened at this check. When one is
+   * opened for the first time later, its tables are a baseline, not news.
+   */
+  unopenedDates?: string[];
   now?: number;
 }
 
@@ -127,8 +134,11 @@ export function updateSnapshot(
   if (!previous) {
     for (const slot of currentSlots) markAlerted(state, slot.id, now);
   } else {
-    newSlots = currentSlots.filter((s) => !previous.slotIds.has(s.id) && !isRecentlyAlerted(state, s.id, now));
-    for (const slot of newSlots) markAlerted(state, slot.id, now);
+    const firstLook = previous.unopenedDates ?? new Set<string>();
+    newSlots = currentSlots.filter((s) => !previous.slotIds.has(s.id) && !firstLook.has(s.date) && !isRecentlyAlerted(state, s.id, now));
+    for (const slot of currentSlots) {
+      if (firstLook.has(slot.date) || newSlots.includes(slot)) markAlerted(state, slot.id, now);
+    }
     // Whatever was known and is no longer in the merged picture is gone
     // (for a partial check that is only slots on dates we re-read).
     for (const [id, slot] of previous.slots) {
@@ -141,6 +151,7 @@ export function updateSnapshot(
     slotIds: new Set(merged.keys()),
     slots: merged,
     checkedAt,
+    unopenedDates: new Set(options.unopenedDates ?? []),
   });
 
   return {

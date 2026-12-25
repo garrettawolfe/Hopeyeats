@@ -82,6 +82,7 @@ export async function validateResyToken(
   try {
     const response = await fetch(`${RESY_API_BASE}/2/user`, {
       method: "GET",
+      signal: AbortSignal.timeout(8_000),
       headers: {
         Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
         "X-Resy-Auth-Token": authToken,
@@ -453,44 +454,58 @@ export interface ReservationLookup {
   known: boolean;
 }
 
-/** Parse Resy's /3/user/reservations payload (shape varies by API version). */
-export function parseReservations(data: unknown): ExistingReservation[] {
+/**
+ * Parse Resy's /3/user/reservations payload (shape varies by API version).
+ * Returns null when the payload is not a recognisable reservation list: an
+ * unreadable answer must never be mistaken for "no reservations".
+ */
+export function parseReservations(data: unknown): ExistingReservation[] | null {
+  const items: unknown = Array.isArray(data) ? data : (data as { reservations?: unknown } | null)?.reservations;
+  if (!Array.isArray(items)) return null;
   const reservations: ExistingReservation[] = [];
-  const items: Array<Record<string, any>> = Array.isArray(data) // eslint-disable-line @typescript-eslint/no-explicit-any
-    ? data
-    : ((data as { reservations?: unknown[] } | null)?.reservations as Array<Record<string, any>> | undefined) ?? []; // eslint-disable-line @typescript-eslint/no-explicit-any
-  for (const item of items) {
-    const dateTime = item.when ?? item.day ?? "";
-    const [datePart, timePart] = typeof dateTime === "string" && dateTime.includes(" ")
-      ? dateTime.split(" ")
-      : [item.day ?? dateTime, item.time_slot ?? ""];
-
+  for (const raw of items as Array<Record<string, any>>) { // eslint-disable-line @typescript-eslint/no-explicit-any
+    if (!raw || typeof raw !== "object") return null;
+    const when = typeof raw.when === "string" ? raw.when : "";
+    const m = when.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/);
+    const date = m ? m[1] : typeof raw.day === "string" ? raw.day.slice(0, 10) : when.slice(0, 10);
+    const time = m ? m[2] : typeof raw.time_slot === "string" ? raw.time_slot.slice(0, 5) : "";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null; // cannot place it on a day: do not pretend we understood
+    const venueRaw = raw.venue?.id?.resy ?? raw.venue?.id ?? raw.venue_id ?? 0;
     reservations.push({
-      reservationId: String(item.reservation_id ?? item.resy_token ?? ""),
-      venue: item.venue?.name ?? "",
-      venueId: item.venue?.id?.resy ?? item.venue?.id ?? item.venue_id ?? 0,
-      date: datePart,
-      time: timePart ? String(timePart).substring(0, 5) : "",
-      partySize: item.num_seats ?? 2,
+      reservationId: String(raw.reservation_id ?? raw.resy_token ?? ""),
+      venue: typeof raw.venue?.name === "string" ? raw.venue.name : "",
+      venueId: Number(venueRaw) || 0,
+      date,
+      time,
+      partySize: Number(raw.num_seats) || 2,
     });
   }
   return reservations;
 }
 
 /**
- * Fetch the account's upcoming reservations from Resy, reporting whether the
- * answer is actually known. Callers that book unattended must look at `known`.
+ * Fetch the account's upcoming reservations from Resy.
+ *
+ * `known` is true only when this call (or a cache entry younger than five
+ * minutes, unless `fresh` is set) actually has Resy's answer. On any failure it
+ * is false, however recent the last good answer was: a booking may have been
+ * made elsewhere since. Callers that book unattended must pass `fresh: true`
+ * and refuse to book when `known` is false.
  */
-export async function lookupExistingReservations(authToken: string): Promise<ReservationLookup> {
+export async function lookupExistingReservations(
+  authToken: string,
+  options: { fresh?: boolean } = {},
+): Promise<ReservationLookup> {
   const key = tokenKey(authToken);
   const cached = reservationCache.get(key);
-  if (cached && Date.now() - cached.fetchedAt < RESERVATION_CACHE_MS) {
+  if (!options.fresh && cached && Date.now() - cached.fetchedAt < RESERVATION_CACHE_MS) {
     return { reservations: cached.reservations, known: true };
   }
 
   try {
     const response = await fetch(`${RESY_API_BASE}/3/user/reservations`, {
       method: "GET",
+      signal: AbortSignal.timeout(8_000),
       headers: {
         Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
         "X-Resy-Auth-Token": authToken,
@@ -503,18 +518,19 @@ export async function lookupExistingReservations(authToken: string): Promise<Res
 
     if (!response.ok) {
       console.error(`[ResyBook] Failed to fetch reservations: ${response.status}`);
-      return { reservations: cached?.reservations ?? [], known: !!cached };
+      return { reservations: cached?.reservations ?? [], known: false };
     }
 
-    const reservations = parseReservations(await response.json());
+    const reservations = parseReservations(await response.json().catch(() => undefined));
+    if (reservations === null) {
+      console.error("[ResyBook] Reservation list had an unrecognised shape");
+      return { reservations: cached?.reservations ?? [], known: false };
+    }
     boundedSet(reservationCache, key, { reservations, fetchedAt: Date.now() });
-    const today = nyDateString();
-    const upcoming = reservations.filter(r => r.date >= today);
-    console.log(`[ResyBook] Fetched ${reservations.length} existing reservations (${upcoming.length} upcoming)`);
     return { reservations, known: true };
   } catch (err) {
     console.error("[ResyBook] Error fetching reservations:", err instanceof Error ? err.message : err);
-    return { reservations: cached?.reservations ?? [], known: !!cached };
+    return { reservations: cached?.reservations ?? [], known: false };
   }
 }
 

@@ -48,6 +48,7 @@ export async function sendNtfyMessage(
   try {
     const res = await fetch(`${server}/${ntfy.topic}`, {
       method: "POST",
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
       headers: {
         // ntfy header values must be latin-1; keep titles ASCII.
@@ -219,6 +220,7 @@ async function sendWebhook(
   try {
     const res = await fetch(config.url, {
       method: "POST",
+      redirect: "error",
       signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
