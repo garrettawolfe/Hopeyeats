@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { restaurants } from "@/data/restaurants";
 import { requireSession } from "@/lib/auth";
 import { addDays, nyDateString } from "@/lib/nyTime";
-import { fetchVenueCalendar, type CalendarResult } from "@/lib/resyApi";
+import { fetchVenueCalendar, hasValidCookies, warmUpImperva, type CalendarResult } from "@/lib/resyApi";
 
 const MAX_IDS = 6;
 const CACHE_MS = 3 * 60 * 1000;
@@ -45,6 +45,8 @@ export async function GET(request: Request) {
       continue;
     }
 
+    // Without the cookies Resy's own site hands out, it refuses even an ordinary request.
+    if (!hasValidCookies()) await warmUpImperva();
     let cal: CalendarResult = await fetchVenueCalendar(r.resyVenueId, today, addDays(today, 60), partySize);
     if (!cal.ok && cal.reason === "error") {
       await new Promise((resolve) => setTimeout(resolve, 400));

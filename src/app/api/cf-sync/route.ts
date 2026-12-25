@@ -10,7 +10,7 @@ import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth";
 import { isValidNtfyTopic } from "@/lib/notifications";
 import { addDays, nyDateString, nyTimeString } from "@/lib/nyTime";
-import { fetchVenueCalendar } from "@/lib/resyApi";
+import { fetchVenueCalendar, hasValidCookies, warmUpImperva } from "@/lib/resyApi";
 import { validateResyToken } from "@/lib/resyBooking";
 import type { TimeFilters } from "@/lib/slotFilters";
 import { advanceDaysFromCalendar, buildWorkerRestaurants } from "@/lib/workerSync";
@@ -55,6 +55,7 @@ export async function POST(request: Request) {
   const today = nyDateString();
   const nowTime = nyTimeString();
   const notes: string[] = [];
+  if (accepted.length > 0 && !hasValidCookies()) await warmUpImperva();
   for (const r of accepted) {
     const cal = await fetchVenueCalendar(r.resyVenueId, today, addDays(today, 60), r.partySize).catch(() => null);
     if (cal?.ok && cal.lastCalendarDay) {

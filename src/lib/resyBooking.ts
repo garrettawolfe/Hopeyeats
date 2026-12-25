@@ -66,6 +66,12 @@ function tokenKey(authToken: string): string {
   return createHash("sha256").update(authToken).digest("hex").slice(0, 24);
 }
 
+/** Resy's own site cookies, when we have them; it is quicker to refuse requests without. */
+function cookieHeader(): Record<string, string> {
+  const cookie = getCookieHeader();
+  return cookie ? { Cookie: cookie } : {};
+}
+
 function accountIdFrom(id: unknown, email: unknown): string | null {
   if ((typeof id === "number" || typeof id === "string") && String(id).trim()) return `id:${String(id).trim()}`;
   if (typeof email === "string" && email.trim()) return `email:${email.trim().toLowerCase()}`;
@@ -99,6 +105,7 @@ export async function validateResyToken(
         Accept: "application/json",
         Origin: "https://resy.com",
         Referer: "https://resy.com/",
+        ...cookieHeader(),
       },
     });
 
@@ -529,6 +536,7 @@ export async function lookupExistingReservations(
         Accept: "application/json",
         Origin: "https://resy.com",
         Referer: "https://resy.com/",
+        ...cookieHeader(),
       },
     });
 

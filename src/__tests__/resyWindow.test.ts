@@ -7,7 +7,11 @@ const fetchVenueCalendar = vi.fn<(...a: unknown[]) => Promise<CalendarResult>>()
 vi.mock("@/lib/resyApi", async (orig) => ({
   ...(await orig<typeof import("@/lib/resyApi")>()),
   fetchVenueCalendar: (...a: unknown[]) => fetchVenueCalendar(...a),
+  hasValidCookies: () => cookiesReady,
+  warmUpImperva: async () => { warmUps++; cookiesReady = true; },
 }));
+let cookiesReady = false;
+let warmUps = 0;
 
 const saved = { ...process.env };
 let cookie = "";
@@ -20,6 +24,8 @@ beforeEach(() => {
   if (!cfg.ok) throw new Error("auth");
   cookie = `${SESSION_COOKIE}=${issueSessionToken("Hope", cfg)}`;
   fetchVenueCalendar.mockReset();
+  cookiesReady = false;
+  warmUps = 0;
 });
 afterEach(() => {
   process.env = { ...saved };
@@ -32,6 +38,16 @@ async function get(query: string) {
 }
 
 describe("GET /api/resy-window", () => {
+  it("gets Resy's cookies before the first lookup, and only once", async () => {
+    fetchVenueCalendar.mockImplementation(async () => cookiesReady
+      ? { ok: true, availableDates: [], scheduledDates: [], lastCalendarDay: addDays(today, 5) }
+      : { ok: false, reason: "blocked" });
+    const { windows } = await get("ids=lilia,misi");
+    expect(windows.lilia.ok).toBe(true);
+    expect(windows.misi.ok).toBe(true);
+    expect(warmUps).toBe(1);
+  });
+
   it("reports the last bookable date and the next date to open, straight from Resy's calendar", async () => {
     const last = addDays(today, 27);
     fetchVenueCalendar.mockResolvedValue({ ok: true, availableDates: [addDays(today, 3)], scheduledDates: [], lastCalendarDay: last });
