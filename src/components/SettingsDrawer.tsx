@@ -2,11 +2,13 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import { restaurants } from "@/data/restaurants";
+import BackgroundAlertsCard from "@/components/BackgroundAlertsCard";
 import ResyConnectCard from "@/components/ResyConnectCard";
 import ResyCookieSync from "@/components/ResyCookieSync";
 import { apiFetch } from "@/lib/clientApi";
 import { parseBookingTimeTo24 } from "@/lib/nyTime";
 import { SETTINGS_DAYS, type AppSettings } from "@/lib/settings";
+import type { BackgroundAlerts } from "@/lib/useBackgroundAlerts";
 import { DEFAULT_DAY_WINDOW } from "@/lib/slotFilters";
 import type { UseResyAuth } from "@/lib/useResyAuth";
 
@@ -17,6 +19,7 @@ interface Props {
   onSettingsChange: (patch: Partial<AppSettings>) => void;
   resy: UseResyAuth;
   profile: string;
+  alerts: BackgroundAlerts;
 }
 
 interface CookieStatus {
@@ -59,10 +62,18 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
   return <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">{children}</h3>;
 }
 
-export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile }: Props) {
+function randomTopic(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return `eats-${Array.from(bytes, (b) => (b % 36).toString(36)).join("")}`;
+}
+
+export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile, alerts }: Props) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
   const lastFocused = useRef<HTMLElement | null>(null);
+  // The parent passes a new function on every render; depending on it below would steal focus on each keystroke.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [showCookieSync, setShowCookieSync] = useState(false);
   const [resyCookies, setResyCookies] = useState<CookieStatus>({ synced: false });
@@ -82,6 +93,7 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
   const [newBlackoutNote, setNewBlackoutNote] = useState("");
   const [notifPermission, setNotifPermission] = useState<string>("unsupported");
 
+  const refreshAlerts = alerts.refresh;
   const loadStatuses = () => {
     apiFetch("/api/resy-cookies").then((r) => r.json()).then(setResyCookies).catch(() => {});
     apiFetch("/api/ot-cookies").then((r) => r.json()).then(setOtCookies).catch(() => {});
@@ -94,18 +106,21 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
     closeRef.current?.focus();
     setNotifPermission(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
     loadStatuses();
+    refreshAlerts();
+    const statusTimer = setInterval(refreshAlerts, 30_000);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     document.addEventListener("keydown", onKey);
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.removeEventListener("keydown", onKey);
+      clearInterval(statusTimer);
       document.body.style.overflow = prevOverflow;
       lastFocused.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open, refreshAlerts]);
 
   if (!open) return null;
 
@@ -477,9 +492,12 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
                 <div className="flex items-center justify-between gap-3">
                   <div>
                     <p className="text-sm font-medium text-charcoal">Phone push via ntfy</p>
-                    <p className="text-xs text-stone-600">Free ntfy app (iOS / Android). Used for new Resy tables, snipe results and the Worker.</p>
+                    <p className="text-xs text-stone-600">Free ntfy app (iOS / Android). Used for new tables, snipe results and the Worker.</p>
                   </div>
-                  <Toggle label="ntfy push" checked={settings.ntfyEnabled} onChange={(next) => update({ ntfyEnabled: next })} />
+                  <Toggle label="ntfy push" checked={settings.ntfyEnabled} onChange={(next) => {
+                    update({ ntfyEnabled: next, ...(next && !settings.ntfyTopic ? { ntfyTopic: randomTopic() } : {}) });
+                    if (!next && alerts.status?.enabled) alerts.turnOff();
+                  }} />
                 </div>
                 {settings.ntfyEnabled && (
                   <div>
@@ -494,10 +512,14 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
                       onChange={(e) => update({ ntfyTopic: e.target.value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) })}
                       className={inputClass}
                     />
-                    <p className="text-xs text-stone-600 mt-1">
-                      Anyone who knows the topic name can read these alerts, so make it long and random. In the ntfy app, subscribe to the same topic.
-                      New-table pushes are sent only while the Live page is open.
+                    <p className="text-xs text-stone-600 mt-1 mb-3">
+                      Install the free ntfy app, tap +, and subscribe to exactly this topic. Anyone who knows the name can read the alerts, so keep it long and random.
                     </p>
+                    <BackgroundAlertsCard
+                      alerts={alerts}
+                      topicReady={settings.ntfyTopic.length > 0}
+                      toggle={<Toggle label="Alerts with this page closed" checked={alerts.status?.enabled === true} onChange={(next) => { if (!alerts.busy) void (next ? alerts.turnOn() : alerts.turnOff()); }} />}
+                    />
                   </div>
                 )}
               </div>
@@ -550,7 +572,7 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
             <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-700 space-y-1.5 leading-relaxed">
               <p><strong>SevenRooms:</strong> open tables are read from SevenRooms&apos; public booking widget about every 5 minutes. Booking happens on SevenRooms.</p>
               <p><strong>OpenTable:</strong> OpenTable usually blocks requests from servers. When it does, the card says so and links to OpenTable — use OpenTable&apos;s own &quot;notify me&quot; alerts for those restaurants.</p>
-              <p><strong>DoorDash:</strong> not monitored at all; cards only link out.</p>
+              <p><strong>DoorDash:</strong> its restaurants here are checked through SevenRooms, which runs their bookings.</p>
               <p>None of these can be booked or sniped from this app.</p>
             </div>
 

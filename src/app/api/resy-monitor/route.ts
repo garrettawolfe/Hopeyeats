@@ -2,11 +2,8 @@ import { createHash } from "node:crypto";
 import { restaurants } from "@/data/restaurants";
 import { requireSession } from "@/lib/auth";
 import { accountKeyFor, bookingLock, type BookingLock } from "@/lib/bookingLock";
-import { addDays, nyDateString } from "@/lib/nyTime";
+import { nyDateString } from "@/lib/nyTime";
 import {
-  checkVenueAvailability,
-  fetchVenueCalendar,
-  getForwardDates,
   getPollDiagnostics,
   getRateLimitStats,
   hasValidCookies,
@@ -17,7 +14,6 @@ import {
   resolveVenueId,
   warmUpImperva,
   type CheckFailure,
-  type VenueCheck,
 } from "@/lib/resyApi";
 import {
   bookReservation,
@@ -37,8 +33,10 @@ import {
   type SerializableSlotDiff,
 } from "@/lib/resyMonitor";
 import { monitoringPausedUntil, oneAtATime, recordAccepted, recordRefused } from "@/lib/resyPace";
+import { checkRestaurant, MAX_FIND_DATES_PER_VENUE, type RestaurantCheck } from "@/lib/resyCheck";
+import { claimPush, releasePush } from "@/lib/pushDedupe";
 import { sanitizeNotificationConfig, sendNotifications, type NotificationConfig } from "@/lib/notifications";
-import { filterDatesByPreference, slotEligibleForAutoBook, slotMatchesFilters, type TimeFilters } from "@/lib/slotFilters";
+import { slotEligibleForAutoBook, slotMatchesFilters, type TimeFilters } from "@/lib/slotFilters";
 
 export const maxDuration = 120;
 
@@ -86,87 +84,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const MAX_FIND_DATES_PER_VENUE = 4;
-const MAX_WINDOW_DAYS = 45;
 const STALLED_CLIENT_MS = 10_000;
-
-/**
- * Check one restaurant: ask the calendar which days in the booking window have
- * inventory, then fetch slots for the first few of those days. If the calendar
- * cannot be read, fall back to looking at the nearest preferred days directly.
- */
-interface RestaurantCheck extends VenueCheck {
-  windowEnd?: string | null;
-  /** dates for which `slots` is the full current answer */
-  authoritativeDates: string[];
-  /** dates the calendar reports as available that were not opened this poll */
-  moreAvailableDates: string[];
-}
-
-async function checkRestaurant(
-  restaurant: MonitoredRestaurant,
-  partySize: number,
-  authToken: string | undefined,
-  filters: TimeFilters | undefined,
-  maxDates: number,
-): Promise<RestaurantCheck> {
-  const today = nyDateString();
-  // Always ask for the widest range: Resy only returns days that are actually open for booking,
-  // so this does not depend on the advance-window number in the data file being right.
-  const windowDays = MAX_WINDOW_DAYS;
-  const windowEndDate = addDays(today, windowDays);
-  let calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, windowEndDate, partySize, authToken);
-  if (!calendar.ok && calendar.reason === "error") {
-    // Resy's calendar endpoint fails intermittently with a 500; one retry usually succeeds.
-    await delay(350);
-    calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, windowEndDate, partySize, authToken);
-  }
-
-  if (!calendar.ok) {
-    if (calendar.reason === "venue_not_found" || calendar.reason === "rate_limited" || calendar.reason === "blocked") {
-      return { slots: [], status: "failed", failure: calendar.reason, datesChecked: 0, datesFailed: 0, okDates: [], authoritativeDates: [], moreAvailableDates: [] };
-    }
-    // Calendar had a persistent error: look at the nearest preferred days directly.
-    const fallbackDates = filterDatesByPreference(getForwardDates(Math.min(windowDays + 1, 14)), filters).slice(0, maxDates);
-    const direct = await checkVenueAvailability(
-      restaurant.resyVenueId, restaurant.name, restaurant.resyUrl, fallbackDates, partySize, authToken, maxDates,
-    );
-    // The window was not fully covered, so a clean result is still only partial.
-    return {
-      ...direct,
-      status: direct.status === "ok" ? "partial" : direct.status,
-      failure: direct.failure ?? "error",
-      authoritativeDates: direct.okDates,
-      moreAvailableDates: [],
-    };
-  }
-
-  const wanted = filterDatesByPreference(calendar.availableDates, filters);
-  const toFetch = wanted.slice(0, maxDates);
-  const notFetched = wanted.slice(maxDates);
-  // Days the calendar covers that are not "available" have no tables: that is a full answer for them.
-  const availableSet = new Set(calendar.availableDates);
-  const soldOutDates = calendar.scheduledDates.filter((d) => !availableSet.has(d));
-
-  if (toFetch.length === 0) {
-    // Whole window read in one call; nothing bookable on the days the user wants.
-    return {
-      slots: [], status: "ok", datesChecked: calendar.scheduledDates.length, datesFailed: 0, okDates: [],
-      windowEnd: calendar.lastCalendarDay, authoritativeDates: calendar.scheduledDates, moreAvailableDates: [],
-    };
-  }
-  const detail = await checkVenueAvailability(
-    restaurant.resyVenueId, restaurant.name, restaurant.resyUrl, toFetch, partySize, authToken, maxDates,
-  );
-  return {
-    ...detail,
-    // Dates beyond the per-poll limit are reported separately (moreAvailableDates), not as a failure.
-    datesChecked: calendar.scheduledDates.length,
-    windowEnd: calendar.lastCalendarDay,
-    authoritativeDates: [...soldOutDates, ...detail.okDates],
-    moreAvailableDates: notFetched,
-  };
-}
 
 /**
  * POST /api/resy-monitor
@@ -580,7 +498,20 @@ export async function POST(request: Request) {
             }),
           }))
           .filter((a) => a.newSlots.length > 0);
-        if (alerts.length > 0) notifyResult = await sendNotifications(notificationConfig, alerts);
+        // The background watcher may already have told this phone about a table.
+        const topic = notificationConfig.ntfy?.topic;
+        const phoneAlerts = topic
+          ? alerts.map((a) => ({ ...a, newSlots: a.newSlots.filter((s) => claimPush(topic, { venue: a.restaurant.id, date: s.date, time: s.time })) })).filter((a) => a.newSlots.length > 0)
+          : [];
+        const nothing = { sent: [] as string[], failed: [] as string[] };
+        const results = await Promise.all([
+          notificationConfig.webhook && alerts.length > 0 ? sendNotifications({ webhook: notificationConfig.webhook }, alerts) : nothing,
+          phoneAlerts.length > 0 ? sendNotifications({ ntfy: notificationConfig.ntfy }, phoneAlerts) : nothing,
+        ]);
+        if (topic && results[1].failed.length > 0) {
+          for (const a of phoneAlerts) for (const s of a.newSlots) releasePush(topic, { venue: a.restaurant.id, date: s.date, time: s.time });
+        }
+        notifyResult = { sent: results.flatMap((r) => r.sent), failed: results.flatMap((r) => r.failed) };
       }
 
       const result: MonitorPollResult = {

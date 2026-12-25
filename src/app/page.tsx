@@ -24,6 +24,7 @@ import AppShell from "@/components/AppShell";
 import SettingsDrawer from "@/components/SettingsDrawer";
 import RestaurantMonitorCard, { type CardCheckState } from "@/components/RestaurantMonitorCard";
 import DebugPanel from "@/components/DebugPanel";
+import { useBackgroundAlerts } from "@/lib/useBackgroundAlerts";
 import { ToastProvider, useToast } from "@/components/Toast";
 import type { LogEntry, LogLevel } from "@/lib/logger";
 import { makeTs } from "@/lib/logger";
@@ -191,6 +192,8 @@ function HomeInner() {
       return next;
     });
   }, [user]);
+
+  const alerts = useBackgroundAlerts(settings, monitoredIds, updateSettings);
 
   const persistSelection = useCallback((monitored: Set<string>, autoBook: Set<string>) => {
     updateSettings({ monitoredIds: Array.from(monitored), autoBookIds: Array.from(autoBook) });
@@ -916,6 +919,7 @@ function HomeInner() {
         onSettingsChange={updateSettings}
         resy={resy}
         profile={user}
+        alerts={alerts}
       />
     </AppShell>
   );

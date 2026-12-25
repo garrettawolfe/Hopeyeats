@@ -19,6 +19,9 @@ interface Props {
 export default function ResyCookieSync({ open, onClose }: Props) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
+  // A ref, because the parent passes a new function each render and re-running the effect would wipe the paste.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [paste, setPaste] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
@@ -32,12 +35,12 @@ export default function ResyCookieSync({ open, onClose }: Props) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

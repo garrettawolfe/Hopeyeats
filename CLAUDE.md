@@ -24,7 +24,7 @@ There is no lint script. `npm run typecheck`, `npm test` and `npm run build` mus
 | **SevenRooms** | Yes — public widget endpoint `api-yoa/availability/widget/range` (max 3 days per request). DoorDash-listed restaurants are SevenRooms venues, so they are covered here; DoorDash itself may show a different allocation. | No. Deep link to SevenRooms / DoorDash. |
 | **OpenTable** | Best effort. OpenTable normally blocks server requests; cards then say "blocked" and link out. The optional cookie sync is experimental and unproven. | No. Deep link. |
 
-Monitoring and auto-book run **only while the Live page is open in a browser**. Scheduled snipes and the Worker run without a browser.
+The Live page's monitoring and auto-book run **only while it is open in a browser**. Background phone alerts (ntfy), scheduled snipes and the Worker run without one. Background alerts never book.
 
 Do not add CAPTCHA solving, proxy rotation or other ways around bot protection. When a platform blocks the server, say so and link out.
 
@@ -52,7 +52,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 
 ### Components (`src/components`)
 
-`AuthGate` (session context), `AppShell`/`AppNav`, `LoginPage`, `SettingsDrawer`, `ResyConnectCard`, `ResyCookieSync`, `RestaurantMonitorCard`, `SnipePanel`, `DebugPanel`, `LogPanel`, `Toast`.
+`AuthGate` (session context), `AppShell`/`AppNav`, `LoginPage`, `SettingsDrawer`, `ResyConnectCard`, `BackgroundAlertsCard`, `ResyCookieSync`, `RestaurantMonitorCard`, `SnipePanel`, `DebugPanel`, `LogPanel`, `Toast`.
 
 ### Lib (`src/lib`)
 
@@ -66,6 +66,11 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `resyMonitor.ts` | Per-client snapshot diffing. `updateSnapshot` must not be called for a failed check. |
 | `slotSelection.ts` / `slotFilters.ts` | What counts as an acceptable slot (shared by browser and server). Unattended booking requires explicit days and a bounded window. |
 | `resyPace.ts` | One monitoring poll at a time server-wide; stops all monitoring requests for 10–60 min when Resy refuses. Do not raise the polling rate: ~270 requests in 35 s got the Railway address refused, which also threatens booking. |
+| `backgroundWatch.ts` | Phone alerts with no browser open: a loop started by `src/instrumentation.ts` when the server starts. Every 90 s it checks the 5 Resy and 2 SevenRooms restaurants that have waited longest, under the same pacing and pause rules as the page. Rests 2-7 AM New York. OpenTable is not covered. |
+| `watchDiff.ts` | What counts as a new table (pure). A failed check, a first look, or a date not opened before is never news. |
+| `watchSettings.ts`, `pushDedupe.ts` | A device saves only what changed on it (PATCH), so devices do not overwrite each other; the page and the watcher never push the same table twice |
+| `watchStore.ts` | Per-user alert settings and memory in Redis; one server process per round |
+| `resyCheck.ts`, `sevenRoomsCheck.ts` | One restaurant check, shared by the page's routes and the watcher |
 | `bookingLock.ts` | Per-account, per-date booking lock shared by snipes, auto-book and tap-to-book |
 | `snipeRunner.ts` | The snipe loop (pure, dependency-injected, heavily tested) |
 | `snipeStore.ts` / `snipeValidation.ts` | Snipes in Redis (one hash field each, atomic run claim), request validation |
@@ -73,7 +78,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `syncedCookies.ts`, `notifyRecords.ts`, `redis.ts`, `qstash.ts` | Per-user stores and service clients |
 | `notifications.ts` | ntfy + webhook dispatch with URL/topic validation |
 | `settings.ts` | Per-profile settings in localStorage (`normalizeSettings` strips retired fields such as a stored Resy password) |
-| `clientApi.ts`, `useResyAuth.ts` | Browser fetch wrapper (signals sign-out), Resy connection hook |
+| `clientApi.ts`, `useResyAuth.ts`, `useBackgroundAlerts.ts` | Browser fetch wrapper (signals sign-out), Resy connection hook |
 | `workerSync.ts` | Builds the restaurant list sent to the Worker from server-side data |
 
 ### API routes (`src/app/api`)
@@ -90,6 +95,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `cron/snipe-scheduler` | QStash callback ~45 s before the drop: claims the run, waits for the drop, runs `runSnipe` |
 | `opentable-monitor`, `sevenrooms-monitor` | External availability with explicit `status` per restaurant |
 | `resy-cookies`, `ot-cookies` | Optional per-user cookie sync |
+| `watch` | Background alerts: status, on/update, off, test push |
 | `cf-sync` | Push config to / read status from the Cloudflare Worker |
 
 ### Cloudflare Worker (`cf-worker/`)
@@ -115,4 +121,6 @@ UI checks are done with Playwright against a local production build (`APP_PASSWO
 
 See `.env.local.example`. Required: `APP_PASSWORD`. For scheduled snipes: `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY`, and `APP_URL` unless `RAILWAY_PUBLIC_DOMAIN` is present. Optional: `SESSION_SECRET`, `QSTASH_URL`, `RESY_RELAY_URL`, `RESY_RELAY_SECRET`.
 
-Resy tokens, ntfy topics and webhook URLs are entered in the app and kept in the browser's localStorage.
+Resy tokens, ntfy topics and webhook URLs are entered in the app and kept in the browser's localStorage. Turning on background alerts also stores the ntfy topic and dining preferences in Redis.
+
+The watcher and the API routes are separate bundles in one process, so state they share (`resyPace.ts`) must live on `globalThis`.

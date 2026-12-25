@@ -92,7 +92,7 @@ interface SlotAlert {
   newSlots: AvailabilitySlot[];
 }
 
-function formatTime12(time24: string): string {
+export function formatTime12(time24: string): string {
   if (!time24) return "";
   const [h, m] = time24.split(":").map(Number);
   const ampm = h >= 12 ? "PM" : "AM";
@@ -100,7 +100,7 @@ function formatTime12(time24: string): string {
   return `${h12}:${String(m).padStart(2, "0")} ${ampm}`;
 }
 
-function formatDate(dateStr: string): string {
+export function formatDate(dateStr: string): string {
   if (!dateStr) return "";
   const d = new Date(dateStr + "T12:00:00");
   return d.toLocaleDateString("en-US", {
