@@ -26,6 +26,13 @@ export interface AppSettings {
   // Per-user persistent state
   autoBookIds: string[];
   monitoredIds: string[];
+  // Notifications
+  browserNotificationsEnabled: boolean;
+  ntfyEnabled: boolean;
+  ntfyTopic: string;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  webhookType: "discord" | "slack" | "generic";
 }
 
 export const DEFAULT_DAY_TIME_WINDOWS: Record<string, DayTimeWindow> = {
@@ -50,6 +57,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   blackoutDates: [],
   autoBookIds: [],
   monitoredIds: [],
+  browserNotificationsEnabled: true,
+  ntfyEnabled: false,
+  ntfyTopic: "",
+  webhookEnabled: false,
+  webhookUrl: "",
+  webhookType: "discord",
 };
 
 const DAYS = [
@@ -616,6 +629,111 @@ export default function SettingsDrawer({
               {!resyAuth?.authenticated && (
                 <p className="text-xs text-amber-600 mt-1.5">Connect Resy account above to enable.</p>
               )}
+            </div>
+          </section>
+
+          {/* Notifications */}
+          <section className="mb-6">
+            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-3">Notifications</h3>
+            <div className="space-y-3">
+              {/* Browser */}
+              <div className="flex items-center justify-between p-3 bg-stone-50 rounded-xl">
+                <div>
+                  <p className="text-xs font-medium text-charcoal">Browser notifications</p>
+                  <p className="text-[10px] text-stone-400">In-tab popup when new slots appear</p>
+                </div>
+                <button
+                  onClick={() => {
+                    if (!local.browserNotificationsEnabled) {
+                      if (typeof Notification !== "undefined" && Notification.permission === "default") {
+                        Notification.requestPermission();
+                      }
+                    }
+                    update({ browserNotificationsEnabled: !local.browserNotificationsEnabled });
+                  }}
+                  className={`w-10 h-5.5 rounded-full transition-colors shrink-0 relative ${local.browserNotificationsEnabled ? "bg-charcoal" : "bg-stone-300"}`}
+                  style={{ width: 40, height: 22 }}
+                >
+                  <div className={`absolute top-0.5 w-4.5 h-4.5 rounded-full bg-white shadow-sm transition-transform ${local.browserNotificationsEnabled ? "translate-x-5" : "translate-x-0.5"}`} style={{ width: 18, height: 18, left: local.browserNotificationsEnabled ? 20 : 2 }} />
+                </button>
+              </div>
+
+              {/* ntfy.sh */}
+              <div className="p-3 bg-stone-50 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-xs font-medium text-charcoal">ntfy.sh push</p>
+                    <p className="text-[10px] text-stone-400">Free mobile + desktop push (iOS/Android app)</p>
+                  </div>
+                  <button
+                    onClick={() => update({ ntfyEnabled: !local.ntfyEnabled })}
+                    className={`rounded-full transition-colors shrink-0 relative ${local.ntfyEnabled ? "bg-charcoal" : "bg-stone-300"}`}
+                    style={{ width: 40, height: 22 }}
+                  >
+                    <div className={`absolute top-0.5 rounded-full bg-white shadow-sm transition-all`} style={{ width: 18, height: 18, left: local.ntfyEnabled ? 20 : 2 }} />
+                  </button>
+                </div>
+                {local.ntfyEnabled && (
+                  <div>
+                    <input
+                      type="text"
+                      placeholder="e.g. wolfepack-eats"
+                      value={local.ntfyTopic}
+                      onChange={(e) => update({ ntfyTopic: e.target.value })}
+                      className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
+                    />
+                    {local.ntfyTopic && (
+                      <a
+                        href={`https://ntfy.sh/${local.ntfyTopic}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[10px] text-blue-500 hover:underline mt-0.5 block"
+                      >
+                        Subscribe at ntfy.sh/{local.ntfyTopic} →
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Webhook */}
+              <div className="p-3 bg-stone-50 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-xs font-medium text-charcoal">Webhook</p>
+                    <p className="text-[10px] text-stone-400">Discord, Slack, or custom POST</p>
+                  </div>
+                  <button
+                    onClick={() => update({ webhookEnabled: !local.webhookEnabled })}
+                    className={`rounded-full transition-colors shrink-0 relative ${local.webhookEnabled ? "bg-charcoal" : "bg-stone-300"}`}
+                    style={{ width: 40, height: 22 }}
+                  >
+                    <div className={`absolute top-0.5 rounded-full bg-white shadow-sm transition-all`} style={{ width: 18, height: 18, left: local.webhookEnabled ? 20 : 2 }} />
+                  </button>
+                </div>
+                {local.webhookEnabled && (
+                  <div className="space-y-1.5">
+                    <div className="flex gap-1">
+                      {(["discord", "slack", "generic"] as const).map((t) => (
+                        <button
+                          key={t}
+                          onClick={() => update({ webhookType: t })}
+                          className={`flex-1 py-1 rounded text-[11px] font-medium transition-colors ${local.webhookType === t ? "bg-charcoal text-white" : "bg-stone-200 text-stone-500 hover:bg-stone-300"}`}
+                        >
+                          {t === "generic" ? "Generic" : t.charAt(0).toUpperCase() + t.slice(1)}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="url"
+                      placeholder={local.webhookType === "discord" ? "https://discord.com/api/webhooks/..." : local.webhookType === "slack" ? "https://hooks.slack.com/services/..." : "https://your-endpoint.com/hook"}
+                      value={local.webhookUrl}
+                      onChange={(e) => update({ webhookUrl: e.target.value })}
+                      className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50 font-mono"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           </section>
 

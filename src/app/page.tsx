@@ -249,7 +249,16 @@ function HomeInner() {
   }, []);
 
   const buildNotificationConfig = useCallback((): NotificationConfig => {
-    return {};
+    const s = settingsRef.current;
+    if (!s) return {};
+    const config: NotificationConfig = {};
+    if (s.ntfyEnabled && s.ntfyTopic) {
+      config.ntfy = { enabled: true, topic: s.ntfyTopic };
+    }
+    if (s.webhookEnabled && s.webhookUrl) {
+      config.webhook = { enabled: true, type: s.webhookType ?? "discord", url: s.webhookUrl };
+    }
+    return config;
   }, []);
 
   // --- Polling ---
@@ -475,7 +484,8 @@ function HomeInner() {
                 const filteredNewCount = result.diffs.reduce((sum, d) => {
                   return sum + d.newSlots.filter((s) => slotMatchesFilters(s, currentSettings)).length;
                 }, 0);
-                if (filteredNewCount > 0 && typeof Notification !== "undefined" && Notification.permission === "granted") {
+                if (filteredNewCount > 0 && currentSettings?.browserNotificationsEnabled !== false &&
+                    typeof Notification !== "undefined" && Notification.permission === "granted") {
                   new Notification("New Resy Reservations!", {
                     body: `${filteredNewCount} new slot${filteredNewCount !== 1 ? "s" : ""} matching your preferences`,
                     tag: "wolfepack-eats",
@@ -515,6 +525,7 @@ function HomeInner() {
           const rdr = r.body.getReader();
           const dec = new TextDecoder();
           let buf = "";
+          let newExternalCount = 0;
           while (true) {
             const { done, value } = await rdr.read();
             if (done) break;
@@ -526,7 +537,14 @@ function HomeInner() {
               try {
                 const ev = JSON.parse(line);
                 if (ev.type === "result" && ev.restaurantId) {
-                  setExternalSlots((prev) => ({ ...prev, [ev.restaurantId]: ev.slots ?? [] }));
+                  const newSlots: unknown[] = ev.slots ?? [];
+                  setExternalSlots((prev) => {
+                    const existing = prev[ev.restaurantId] ?? [];
+                    if (cycle > 0 && newSlots.length > existing.length) {
+                      newExternalCount += newSlots.length - existing.length;
+                    }
+                    return { ...prev, [ev.restaurantId]: newSlots };
+                  });
                   setLastCheckedMap((prevMap) => {
                     const next = new Map(prevMap);
                     next.set(ev.restaurantId, new Date().toISOString());
@@ -535,6 +553,13 @@ function HomeInner() {
                 }
               } catch { /* skip malformed */ }
             }
+          }
+          if (newExternalCount > 0 && currentSettings?.browserNotificationsEnabled !== false &&
+              typeof Notification !== "undefined" && Notification.permission === "granted") {
+            new Notification("New Reservations Available!", {
+              body: `${newExternalCount} new slot${newExternalCount !== 1 ? "s" : ""} found`,
+              tag: "wolfepack-external",
+            });
           }
         } catch { /* non-critical */ }
       };
