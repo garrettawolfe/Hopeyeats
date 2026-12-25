@@ -9,9 +9,11 @@
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/auth";
 import { isValidNtfyTopic } from "@/lib/notifications";
+import { addDays, nyDateString, nyTimeString } from "@/lib/nyTime";
+import { fetchVenueCalendar } from "@/lib/resyApi";
 import { validateResyToken } from "@/lib/resyBooking";
 import type { TimeFilters } from "@/lib/slotFilters";
-import { buildWorkerRestaurants } from "@/lib/workerSync";
+import { advanceDaysFromCalendar, buildWorkerRestaurants } from "@/lib/workerSync";
 
 function workerConfig(): { url: string; secret: string } | { error: string } {
   const url = process.env.RESY_RELAY_URL?.trim();
@@ -48,6 +50,25 @@ export async function POST(request: Request) {
   if (resy.paymentMethodId == null) return NextResponse.json({ error: "Your Resy account has no payment method on file." }, { status: 400 });
 
   const { accepted, rejected } = buildWorkerRestaurants(Array.isArray(body.restaurants) ? body.restaurants.slice(0, 40) : []);
+  // Take each restaurant's advance window from what Resy shows right now rather
+  // than trusting the data file: an off-by-one there would aim at the wrong date.
+  const today = nyDateString();
+  const nowTime = nyTimeString();
+  const notes: string[] = [];
+  for (const r of accepted) {
+    const cal = await fetchVenueCalendar(r.resyVenueId, today, addDays(today, 60), r.partySize).catch(() => null);
+    if (cal?.ok && cal.lastCalendarDay) {
+      const live = advanceDaysFromCalendar(today, cal.lastCalendarDay, nowTime, r.dropTime);
+      if (live !== null && live !== r.advanceDays) {
+        notes.push(`${r.name}: Resy currently releases ${live} days ahead (saved data said ${r.advanceDays}); using ${live}.`);
+        r.advanceDays = live;
+      }
+    } else {
+      notes.push(`${r.name}: could not read the booking window from Resy just now; using ${r.advanceDays} days ahead from saved data.`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
   const prefs = {
     preferredDays: body.prefs?.preferredDays ?? [],
     dayTimeWindows: body.prefs?.dayTimeWindows ?? {},
@@ -78,6 +99,7 @@ export async function POST(request: Request) {
       ok: true,
       restaurantCount: data.restaurantCount ?? accepted.length,
       rejected: [...rejected, ...(data.rejected ?? [])],
+      notes,
     });
   } catch (err) {
     console.error("[CFSync] Fetch error:", err instanceof Error ? err.message : err);

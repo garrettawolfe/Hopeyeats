@@ -6,7 +6,7 @@ import type { AvailabilitySlot } from "@/lib/resyApi";
 import type { MonitorPollResult, SerializableSlotDiff } from "@/lib/resyMonitor";
 import type { NotificationConfig } from "@/lib/notifications";
 import type { ExternalSlot, ExternalStatus } from "@/lib/externalMonitor";
-import { openTableRestaurantUrl, sevenRoomsBookingUrl } from "@/lib/externalMonitor";
+import { platformLinks } from "@/lib/externalMonitor";
 import {
   DEFAULT_BRUNCH_TIME_WINDOWS,
   loadSettings,
@@ -862,11 +862,7 @@ function HomeInner() {
                   bookingInProgress={bookingInProgress}
                   check={checkStates[r.id] ?? null}
                   partySize={partySize}
-                  externalUrl={
-                    r.reservationMethod === "opentable" && r.openTableSlug ? openTableRestaurantUrl(r.openTableSlug)
-                      : r.reservationMethod === "sevenrooms" && r.sevenRoomsVenueId ? sevenRoomsBookingUrl(r.sevenRoomsVenueId, undefined, partySize)
-                      : r.website
-                  }
+                  platformLinks={isResy(r.id) ? [] : platformLinks(r, partySize)}
                 />
               </li>
             ))}

@@ -13,7 +13,7 @@ function levelColor(level: LogEntry["level"]) {
     case "error": return "text-red-400";
     case "warn": return "text-amber-400";
     case "success": return "text-emerald-400";
-    case "debug": return "text-stone-500";
+    case "debug": return "text-stone-400";
     default: return "text-stone-300";
   }
 }
@@ -41,7 +41,7 @@ export default function LogPanel({ entries, title = "Logs", defaultOpen = false 
 
   useEffect(() => {
     if (open && bottomRef.current) {
-      bottomRef.current.scrollIntoView({ behavior: "smooth" });
+      bottomRef.current.scrollIntoView({ block: "nearest" });
     }
   }, [entries, open]);
 
@@ -50,10 +50,10 @@ export default function LogPanel({ entries, title = "Logs", defaultOpen = false 
     .join("\n");
 
   function handleCopy() {
-    navigator.clipboard.writeText(copyText).then(() => {
+    navigator.clipboard?.writeText(copyText).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
+    }).catch(() => {});
   }
 
   const errorCount = entries.filter((e) => e.level === "error").length;
@@ -62,53 +62,53 @@ export default function LogPanel({ entries, title = "Logs", defaultOpen = false 
   return (
     <div className="bg-charcoal rounded-xl overflow-hidden border border-stone-700">
       {/* Header */}
-      <button
-        onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-stone-800 transition-colors"
-      >
-        <div className="flex items-center gap-2">
-          <span className="text-stone-300 text-sm font-medium">{title}</span>
-          <span className="text-stone-500 text-xs">({entries.length})</span>
-          {errorCount > 0 && (
-            <span className="text-xs text-red-400 bg-red-400/10 px-1.5 py-0.5 rounded">
-              {errorCount} error{errorCount !== 1 ? "s" : ""}
-            </span>
-          )}
-          {warnCount > 0 && errorCount === 0 && (
-            <span className="text-xs text-amber-400 bg-amber-400/10 px-1.5 py-0.5 rounded">
-              {warnCount} warn{warnCount !== 1 ? "s" : ""}
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          {entries.length > 0 && (
-            <span
-              role="button"
-              tabIndex={0}
-              onClick={(e) => { e.stopPropagation(); handleCopy(); }}
-              onKeyDown={(e) => e.key === "Enter" && handleCopy()}
-              className="text-xs text-stone-400 hover:text-white px-2 py-0.5 rounded border border-stone-600 hover:border-stone-400 transition-colors"
-            >
-              {copied ? "Copied!" : "Copy"}
-            </span>
-          )}
+      <div className="flex items-center">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="flex-1 min-w-0 flex items-center justify-between gap-2 px-4 py-3 text-left hover:bg-stone-800 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <span className="text-stone-200 text-sm font-medium">{title}</span>
+            <span className="text-stone-300 text-xs">({entries.length})</span>
+            {errorCount > 0 && (
+              <span className="text-xs text-red-300 bg-red-400/10 px-1.5 py-0.5 rounded">
+                {errorCount} error{errorCount !== 1 ? "s" : ""}
+              </span>
+            )}
+            {warnCount > 0 && errorCount === 0 && (
+              <span className="text-xs text-amber-300 bg-amber-400/10 px-1.5 py-0.5 rounded">
+                {warnCount} warn{warnCount !== 1 ? "s" : ""}
+              </span>
+            )}
+          </span>
           <svg
-            className={`w-4 h-4 text-stone-500 transition-transform ${open ? "rotate-180" : ""}`}
-            fill="none" stroke="currentColor" viewBox="0 0 24 24"
+            className={`w-4 h-4 text-stone-300 transition-transform shrink-0 ${open ? "rotate-180" : ""}`}
+            fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"
           >
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
           </svg>
-        </div>
-      </button>
+        </button>
+        {entries.length > 0 && (
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="shrink-0 mr-3 text-xs text-stone-200 hover:text-white px-3 py-1.5 rounded border border-stone-500 hover:border-stone-300 transition-colors"
+          >
+            {copied ? "Copied" : "Copy"}
+          </button>
+        )}
+      </div>
 
       {open && (
         <div className="border-t border-stone-700 max-h-64 overflow-y-auto font-mono text-xs px-3 py-2 space-y-0.5 bg-stone-900">
           {entries.length === 0 ? (
-            <p className="text-stone-600 py-2">No log entries yet.</p>
+            <p className="text-stone-400 py-2">No log entries yet.</p>
           ) : (
             entries.map((e, i) => (
               <div key={i} className="flex gap-2 items-start">
-                <span className="text-stone-600 shrink-0">{e.ts}</span>
+                <span className="text-stone-400 shrink-0">{e.ts}</span>
                 <span className={`shrink-0 ${levelColor(e.level)}`}>{levelTag(e.level)}</span>
                 <span className="text-stone-300 break-all">{e.msg}</span>
               </div>

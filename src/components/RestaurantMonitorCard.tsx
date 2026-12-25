@@ -42,8 +42,8 @@ interface Props {
   bookingInProgress: string | null;
   check: CardCheckState | null;
   partySize: number;
-  /** where to go to book/check on the platform itself */
-  externalUrl: string | null;
+  /** where to go to book/check on the platform itself (non-Resy restaurants) */
+  platformLinks: Array<{ label: string; url: string }>;
 }
 
 const PLATFORM: Record<string, { label: string; className: string } | undefined> = {
@@ -72,7 +72,8 @@ function statusLine(restaurant: Restaurant, check: CardCheckState | null, isExte
   const platform = isExternal ? PLATFORM[restaurant.reservationMethod]?.label ?? "The platform" : "Resy";
 
   if (check.status === "ok") {
-    return { text: hasSlots ? `Checked ${at}` : `No openings in your windows · checked ${at}`, tone: "muted" };
+    const source = restaurant.reservationMethod === "sevenrooms" ? " on SevenRooms (DoorDash may list different tables)" : "";
+    return { text: hasSlots ? `Checked ${at}${source}` : `No openings in your windows${source} · checked ${at}`, tone: "muted" };
   }
   if (check.status === "partial") {
     return { text: `Partly checked ${at} — more dates may have tables than shown.`, tone: "warn" };
@@ -103,7 +104,7 @@ export default function RestaurantMonitorCard({
   bookingInProgress,
   check,
   partySize,
-  externalUrl,
+  platformLinks,
 }: Props) {
   const method = restaurant.reservationMethod;
   const isExternal = method === "opentable" || method === "sevenrooms" || method === "doordash";
@@ -208,7 +209,7 @@ export default function RestaurantMonitorCard({
                       ? openTableRestaurantUrl(restaurant.openTableSlug, date, slot.time, partySize)
                       : method === "sevenrooms" && restaurant.sevenRoomsVenueId
                         ? sevenRoomsBookingUrl(restaurant.sevenRoomsVenueId, date, partySize)
-                        : externalUrl ?? "#";
+                        : platformLinks[0]?.url ?? "#";
                     return (
                       <a
                         key={`${date}-${slot.time}`}
@@ -305,11 +306,19 @@ export default function RestaurantMonitorCard({
       {line && (
         <div className={`border-t px-3 sm:px-5 py-2.5 ${line.tone === "warn" ? "border-amber-200 bg-amber-50" : "border-stone-100"}`}>
           <p className={`text-xs ${line.tone === "warn" ? "text-amber-900" : "text-stone-600"}`}>{line.text}</p>
-          {isExternal && externalUrl && (
-            <a href={externalUrl} target="_blank" rel="noopener noreferrer" className="inline-block mt-1 text-xs font-medium text-charcoal underline py-1">
-              Open {restaurant.name} on {platform?.label ?? "its site"}
-              <span className="sr-only"> (opens in a new tab)</span>
-            </a>
+          {isExternal && platformLinks.length > 0 && (
+            <p className="mt-1 text-xs text-charcoal">
+              Open {restaurant.name} on{" "}
+              {platformLinks.map((link, i) => (
+                <span key={link.label}>
+                  {i > 0 && " or "}
+                  <a href={link.url} target="_blank" rel="noopener noreferrer" className="font-medium underline py-1">
+                    {link.label}
+                    <span className="sr-only"> (opens in a new tab)</span>
+                  </a>
+                </span>
+              ))}
+            </p>
           )}
         </div>
       )}

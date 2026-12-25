@@ -334,11 +334,11 @@ describe("input hygiene", () => {
   });
 
   it("the Worker only receives restaurants with a known fixed drop time, in 24h form", () => {
-    const { accepted, rejected } = buildWorkerRestaurants([{ id: "lilia", partySize: 4 }, { id: "kisa" }, { id: "cervos" }, { id: "nope" }, { id: "don-angie" }]);
-    expect(accepted.find((r) => r.id === "lilia")).toMatchObject({ dropTime: "10:00", advanceDays: 28, partySize: 4, resyVenueId: 418 });
+    const { accepted, rejected } = buildWorkerRestaurants([{ id: "lilia", partySize: 4 }, { id: "kisa" }, { id: "misi" }, { id: "nope" }, { id: "don-angie" }]);
+    expect(accepted.find((r) => r.id === "lilia")).toMatchObject({ dropTime: "10:00", advanceDays: 27, partySize: 4, resyVenueId: 418 });
     // "12:00 AM ET" must become midnight, not noon or "12".
     expect(accepted.find((r) => r.id === "kisa")?.dropTime).toBe("00:00");
-    expect(rejected.map((r) => r.id).sort()).toEqual(["cervos", "don-angie", "nope"]);
+    expect(rejected.map((r) => r.id).sort()).toEqual(["don-angie", "misi", "nope"]);
     for (const r of accepted) expect(r.dropTime).toMatch(/^\d{2}:\d{2}$/);
   });
 });

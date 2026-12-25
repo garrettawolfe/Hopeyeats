@@ -1,10 +1,16 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
   title: "WolfePack Eats — Restaurant Reservation Monitor",
   description:
-    "Monitor and auto-book restaurant reservations across NYC, Miami, and the Hamptons.",
+    "Watch hot New York restaurants for open tables and book Resy at the moment reservations drop.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#1C1C1C",
 };
 
 export default function RootLayout({

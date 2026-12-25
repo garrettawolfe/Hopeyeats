@@ -108,7 +108,9 @@ async function checkRestaurant(
   maxDates: number,
 ): Promise<RestaurantCheck> {
   const today = nyDateString();
-  const windowDays = Math.min(Math.max(restaurant.advanceDays + 2, 3), MAX_WINDOW_DAYS);
+  // Always ask for the widest range: Resy only returns days that are actually open for booking,
+  // so this does not depend on the advance-window number in the data file being right.
+  const windowDays = MAX_WINDOW_DAYS;
   const windowEndDate = addDays(today, windowDays);
   let calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, windowEndDate, partySize, authToken);
   if (!calendar.ok && calendar.reason === "error") {

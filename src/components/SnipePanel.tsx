@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 
 import type { Restaurant } from "@/data/restaurants";
+import { verification } from "@/data/verification";
 import type { LogLevel } from "@/lib/logger";
 import { apiFetch } from "@/lib/clientApi";
 import { diningDateForNextDrop, parseBookingTimeTo24, weekdayName } from "@/lib/nyTime";
@@ -23,6 +24,10 @@ interface ScheduledSnipe {
   qstashScheduled?: boolean;
   notifies?: boolean;
 }
+
+type LiveWindow =
+  | { ok: true; lastBookableDate: string; nextDateToOpen: string; availableDates: string[] }
+  | { ok: false; reason: string };
 
 interface Props {
   restaurants: Restaurant[];
@@ -99,6 +104,30 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
   const [dateError, setDateError] = useState("");
 
   const [scheduledSnipes, setScheduledSnipes] = useState<ScheduledSnipe[]>([]);
+  // What Resy itself currently reports for each selected restaurant's booking window.
+  const [liveWindows, setLiveWindows] = useState<Record<string, LiveWindow>>({});
+
+  const selectedKey = Array.from(selectedIds).sort().join(",");
+  useEffect(() => {
+    if (!selectedKey) return;
+    let cancelled = false;
+    apiFetch(`/api/resy-window?ids=${encodeURIComponent(selectedKey)}&partySize=${snipePartySize}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.windows) setLiveWindows((prev) => ({ ...prev, ...data.windows }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedKey, snipePartySize]);
+
+  /** The date the next drop will release: Resy's live answer when we have it, else computed from the data file. */
+  const dropDateFor = useCallback((r: Restaurant): string | null => {
+    const live = liveWindows[r.id];
+    if (live?.ok) return live.nextDateToOpen;
+    return getDropDate(r, scheduleDropTime);
+  }, [liveWindows, scheduleDropTime]);
 
   // Earliest valid dining date across all selected restaurants.
   // A date is valid only if its drop hasn't already passed (date >= getDropDate).
@@ -108,11 +137,11 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
     for (const id of selectedIds) {
       const r = restaurants.find(x => x.id === id);
       if (!r?.advanceDays) continue;
-      const dd = getDropDate(r, scheduleDropTime);
+      const dd = dropDateFor(r);
       if (dd && dd > latest) latest = dd;
     }
     return latest;
-  }, [selectedIds, restaurants, scheduleDropTime]);
+  }, [selectedIds, restaurants, dropDateFor]);
   const [redisAvailable, setRedisAvailable] = useState<boolean | null>(null);
   const [schedulingWarning, setSchedulingWarning] = useState<string | null>(null);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
@@ -151,10 +180,10 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
     const drops = new Set<string>();
     for (const id of selectedIds) {
       const r = restaurants.find(x => x.id === id);
-      if (r) { const dd = getDropDate(r, scheduleDropTime); if (dd) drops.add(dd); }
+      if (r) { const dd = dropDateFor(r); if (dd) drops.add(dd); }
     }
     if (drops.size > 0) setDates(Array.from(drops).sort());
-  }, [selectedIds, restaurants, datesCustomized, scheduleDropTime]);
+  }, [selectedIds, restaurants, datesCustomized, dropDateFor]);
 
   const fetchScheduledSnipes = useCallback(async () => {
     try {
@@ -230,7 +259,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
     const selected = restaurants.filter(r => selectedIds.has(r.id));
     const dropDates = new Set<string>(dates);
     for (const r of selected) {
-      const dd = getDropDate(r, scheduleDropTime);
+      const dd = dropDateFor(r);
       if (dd) dropDates.add(dd);
     }
     setDates(Array.from(dropDates).sort());
@@ -345,11 +374,11 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
               {Array.from(selectedIds).map(id => {
                 const r = restaurants.find(x => x.id === id);
                 if (!r) return null;
-                const dropDate = getDropDate(r, scheduleDropTime);
+                const dropDate = dropDateFor(r);
                 return (
                   <span key={id} className="inline-flex items-center gap-1.5 bg-charcoal text-white text-xs font-medium px-2.5 py-1.5 rounded-lg">
                     <span>{r.name}</span>
-                    {dropDate && <span className="text-white/60 text-[10px]">next: {formatDateShort(dropDate)}</span>}
+                    {dropDate && <span className="text-white/80 text-xs">next: {formatDateShort(dropDate)}</span>}
                     <button type="button" onClick={() => toggleRestaurant(id)} aria-label={`Remove ${r.name}`} className="text-white/80 hover:text-white leading-none -mr-1.5 w-7 h-7 flex items-center justify-center"><span aria-hidden="true">&times;</span></button>
                   </span>
                 );
@@ -357,19 +386,47 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
             </div>
           )}
 
+          {/* What is known about each selected restaurant's release, and how well */}
+          {selectedIds.size > 0 && (
+            <ul className="mb-2 space-y-1 text-xs text-stone-700">
+              {Array.from(selectedIds).map(id => {
+                const r = restaurants.find(x => x.id === id);
+                if (!r) return null;
+                const live = liveWindows[id];
+                const conf = verification[id]?.dropTime ?? "unknown";
+                return (
+                  <li key={id} className="bg-stone-50 border border-stone-200 rounded-lg px-2.5 py-1.5">
+                    <strong>{r.name}:</strong>{" "}
+                    {live?.ok
+                      ? <>Resy books through {formatDateShort(live.lastBookableDate)} right now, so the next date to open is <strong>{formatDateShort(live.nextDateToOpen)}</strong>.</>
+                      : live
+                        ? <>Could not read the booking window from Resy ({live.reason}); using {r.advanceDays} days ahead from saved data.</>
+                        : <>Checking Resy&apos;s booking window…</>}{" "}
+                    {r.bookingTime
+                      ? conf === "verified"
+                        ? <>Releases at {r.bookingTime.replace(" ET", "")} New York time.</>
+                        : <span className="text-amber-800">Release time {r.bookingTime.replace(" ET", "")} is unconfirmed — check the restaurant&apos;s Resy page.</span>
+                      : <span className="text-amber-800">Release time unknown — set the drop time yourself from the restaurant&apos;s Resy page.</span>}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
           <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
             {resyRestaurants.map(r => {
               const isSelected = selectedIds.has(r.id);
-              const dropDate = getDropDate(r, scheduleDropTime);
+              // Each row is computed for that restaurant's own release time when it is known.
+              const dropDate = isSelected ? dropDateFor(r) : getDropDate(r, parseBookingTimeTo24(r.bookingTime) ?? scheduleDropTime);
               return (
                 <button key={r.id} type="button" aria-pressed={isSelected} onClick={() => toggleRestaurant(r.id)} className={sel(isSelected)}>
                   <span className="font-medium text-sm truncate">{r.name}</span>
                   <div className="text-right shrink-0 ml-3 leading-tight">
-                    <div className={`text-[11px] ${isSelected ? "text-white/60" : "text-stone-400"}`}>
-                      {r.bookingTime ? `${r.advanceDays}d @ ${r.bookingTime}` : r.advanceDays ? `${r.advanceDays}d rolling` : ""}
+                    <div className={`text-xs ${isSelected ? "text-white/80" : "text-stone-600"}`}>
+                      {r.bookingTime ? `${r.advanceDays}d @ ${r.bookingTime.replace(" ET", "")}` : `${r.advanceDays}d · time unknown`}
                     </div>
                     {dropDate && (
-                      <div className={`text-[11px] font-semibold ${isSelected ? "text-white" : "text-amber-600"}`}>
+                      <div className={`text-xs font-semibold ${isSelected ? "text-white" : "text-amber-800"}`}>
                         next: {formatDateShort(dropDate)}
                       </div>
                     )}
@@ -521,7 +578,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
             .map(id => restaurants.find(r => r.id === id))
             .filter((r): r is NonNullable<typeof r> => !!r && !!r.bookingTime && !!r.advanceDays)
             .map(r => {
-              const dropDate = getDropDate(r, scheduleDropTime)!;
+              const dropDate = dropDateFor(r);
+              if (!dropDate) return null;
               return dates.includes(dropDate) ? null : { name: r.name, dropDate, bookingTime: r.bookingTime! };
             })
             .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -573,7 +631,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
                       {snipe.restaurantNames.join(", ")}
                     </p>
                     <p className="text-xs text-stone-600">
-                      {snipe.dates.map(d => formatDateShort(d)).join(", ")} · party of {snipe.partySize} · fires {new Date(snipe.dropAt).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} NY
+                      {snipe.dates.map(d => formatDateShort(d)).join(", ")} · party of {snipe.partySize} · drop {new Date(snipe.dropAt).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} NY
                     </p>
                     {snipe.result && <p className={`text-xs mt-0.5 break-words ${snipe.status === "completed" ? "text-emerald-700" : "text-red-700"}`}>{snipe.result}</p>}
                   </div>

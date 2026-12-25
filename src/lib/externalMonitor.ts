@@ -106,6 +106,14 @@ export function sevenRoomsBookingUrl(venueSlug: string, date?: string, partySize
   return qs ? `${base}?${qs}` : base;
 }
 
+/**
+ * DoorDash's reservation pages are SevenRooms venues under the same slug
+ * (seen on several restaurants' own "Reserve" links).
+ */
+export function doorDashReservationUrl(venueSlug: string): string {
+  return `https://www.doordash.com/reservations/r/${encodeURIComponent(venueSlug)}`;
+}
+
 // ─── OpenTable ───────────────────────────────────────────────────────────────
 // OpenTable sits behind bot protection that usually refuses datacenter IPs.
 // This check is best-effort and frequently comes back "blocked"; the app then
@@ -164,4 +172,25 @@ export function summariseDateOutcomes(
       : { status: "error", slots: [], message: "The platform could not be reached or sent an unreadable answer." };
   }
   return { status: "partial", slots, message: `${failed} of ${outcomes.length} date checks failed.` };
+}
+
+/** Where to send someone to look at (and book) a restaurant on its own platform. */
+export function platformLinks(
+  r: { reservationMethod: string; name: string; openTableSlug: string | null; sevenRoomsVenueId: string | null; website: string | null },
+  partySize: number,
+): Array<{ label: string; url: string }> {
+  if (r.reservationMethod === "opentable") {
+    return [
+      r.openTableSlug
+        ? { label: "OpenTable", url: openTableRestaurantUrl(r.openTableSlug) }
+        : { label: "Search OpenTable", url: `https://www.opentable.com/s?term=${encodeURIComponent(`${r.name} New York`)}` },
+    ];
+  }
+  if (r.reservationMethod === "sevenrooms" && r.sevenRoomsVenueId) {
+    return [
+      { label: "SevenRooms", url: sevenRoomsBookingUrl(r.sevenRoomsVenueId, undefined, partySize) },
+      { label: "DoorDash", url: doorDashReservationUrl(r.sevenRoomsVenueId) },
+    ];
+  }
+  return r.website ? [{ label: "Website", url: r.website }] : [];
 }

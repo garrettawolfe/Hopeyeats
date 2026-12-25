@@ -34,7 +34,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastContext.Provider value={{ addToast }}>
       {children}
-      <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm">
+      {/* Announced by screen readers; errors interrupt, the rest wait their turn. */}
+      <div className="fixed bottom-4 left-4 right-4 sm:left-auto z-[70] space-y-2 sm:max-w-sm pointer-events-none" aria-live="polite" aria-relevant="additions">
         {toasts.map(toast => (
           <ToastItem key={toast.id} toast={toast} onDismiss={removeToast} />
         ))}
@@ -52,19 +53,27 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string)
   }, [toast, onDismiss]);
 
   const bgClass =
-    toast.type === "success" ? "bg-emerald-600" :
-    toast.type === "error" ? "bg-red-600" :
+    toast.type === "success" ? "bg-emerald-700" :
+    toast.type === "error" ? "bg-red-700" :
     "bg-charcoal";
 
   return (
     <div
-      className={`${bgClass} text-white px-4 py-3 rounded-xl shadow-lg text-sm flex items-center gap-3 animate-slide-up cursor-pointer`}
-      onClick={() => onDismiss(toast.id)}
+      role={toast.type === "error" ? "alert" : "status"}
+      className={`${bgClass} text-white pl-4 pr-2 py-2 rounded-xl shadow-lg text-sm flex items-center gap-3 animate-slide-up pointer-events-auto`}
     >
-      <span className="shrink-0">
+      <span className="shrink-0" aria-hidden="true">
         {toast.type === "success" ? "✓" : toast.type === "error" ? "✕" : "ℹ"}
       </span>
-      <span>{toast.message}</span>
+      <span className="flex-1 min-w-0 break-words">{toast.message}</span>
+      <button
+        type="button"
+        onClick={() => onDismiss(toast.id)}
+        aria-label="Dismiss"
+        className="shrink-0 w-9 h-9 flex items-center justify-center rounded-lg hover:bg-white/15 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+      >
+        <span aria-hidden="true" className="text-lg leading-none">&times;</span>
+      </button>
     </div>
   );
 }

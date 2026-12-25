@@ -8,6 +8,22 @@
 import { restaurants } from "@/data/restaurants";
 import { parseBookingTimeTo24 } from "@/lib/nyTime";
 
+function daysBetween(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+/**
+ * How many days ahead a restaurant releases, worked out from what Resy shows
+ * right now: the last bookable date is `today + N` once today's release has
+ * happened, and `today + N - 1` before it.
+ */
+export function advanceDaysFromCalendar(todayNY: string, lastCalendarDay: string, nowTimeNY: string, dropTime: string): number | null {
+  const offset = daysBetween(todayNY, lastCalendarDay);
+  if (!Number.isFinite(offset) || offset < 0) return null;
+  const n = nowTimeNY >= dropTime ? offset : offset + 1;
+  return n >= 1 && n <= 120 ? n : null;
+}
+
 export interface WorkerRestaurant {
   id: string;
   name: string;

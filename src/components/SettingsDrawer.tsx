@@ -76,7 +76,7 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
   const [workerOpen, setWorkerOpen] = useState(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus | null>(null);
   const [workerSyncing, setWorkerSyncing] = useState(false);
-  const [workerResult, setWorkerResult] = useState<{ ok: boolean; text: string; rejected?: Array<{ name: string; reason: string }> } | null>(null);
+  const [workerResult, setWorkerResult] = useState<{ ok: boolean; text: string; rejected?: Array<{ name: string; reason: string }>; notes?: string[] } | null>(null);
 
   const [newBlackoutDate, setNewBlackoutDate] = useState("");
   const [newBlackoutNote, setNewBlackoutNote] = useState("");
@@ -210,9 +210,9 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
           prefs: { preferredDays: settings.preferredDays, dayTimeWindows: settings.dayTimeWindows, blackoutDates: settings.blackoutDates },
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; restaurantCount?: number; rejected?: Array<{ name: string; reason: string }> };
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; restaurantCount?: number; rejected?: Array<{ name: string; reason: string }>; notes?: string[] };
       if (res.ok && data.ok) {
-        setWorkerResult({ ok: true, text: `Synced ${data.restaurantCount} restaurant${data.restaurantCount !== 1 ? "s" : ""} to the Worker.`, rejected: data.rejected });
+        setWorkerResult({ ok: true, text: `Synced ${data.restaurantCount} restaurant${data.restaurantCount !== 1 ? "s" : ""} to the Worker.`, rejected: data.rejected, notes: data.notes });
         loadStatuses();
       } else {
         setWorkerResult({ ok: false, text: data.error ?? `Sync failed (HTTP ${res.status}).` });
@@ -455,13 +455,21 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
                   />
                 </div>
                 {settings.browserNotificationsEnabled && notifPermission !== "granted" && (
-                  <p className="text-xs text-amber-800 mt-2">
-                    {notifPermission === "unsupported"
-                      ? "This browser does not support page notifications (typical on phones). Use ntfy below for phone alerts."
-                      : notifPermission === "denied"
-                        ? "Notifications are blocked for this site in your browser settings."
-                        : "Permission not granted yet — toggle off and on to be asked."}
-                  </p>
+                  <div className="text-xs text-amber-800 mt-2">
+                    {notifPermission === "unsupported" ? (
+                      <p>This browser does not support page notifications (typical on phones). Use ntfy below for phone alerts.</p>
+                    ) : notifPermission === "denied" ? (
+                      <p>Notifications are blocked for this site in your browser settings.</p>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => Notification.requestPermission().then(setNotifPermission).catch(() => {})}
+                        className="px-3 py-1.5 bg-white border border-amber-300 rounded-lg font-medium text-amber-900"
+                      >
+                        Allow notifications in this browser
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -710,6 +718,11 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
                     {workerResult && (
                       <div role={workerResult.ok ? "status" : "alert"} className={`p-2 rounded-lg text-xs ${workerResult.ok ? "bg-emerald-50 text-emerald-800" : "bg-red-50 text-red-700"}`}>
                         <p>{workerResult.text}</p>
+                        {workerResult.notes && workerResult.notes.length > 0 && (
+                          <ul className="mt-1 list-disc list-inside">
+                            {workerResult.notes.map((n) => <li key={n}>{n}</li>)}
+                          </ul>
+                        )}
                         {workerResult.rejected && workerResult.rejected.length > 0 && (
                           <ul className="mt-1 list-disc list-inside">
                             {workerResult.rejected.map((r) => <li key={r.name}>Not synced — {r.name}: {r.reason}</li>)}
