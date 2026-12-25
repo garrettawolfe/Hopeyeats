@@ -359,7 +359,7 @@ function HomeInner() {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: controller.signal,
-              body: JSON.stringify({ restaurantIds: ids, partySize, daysAhead: 14, timeFilters: pollFilters }),
+              body: JSON.stringify({ restaurantIds: ids, partySize, daysAhead: 15, timeFilters: pollFilters }),
             });
             if (!res.ok || !res.body) {
               addLog("error", "poll", `${endpoint} failed (HTTP ${res.status})`);

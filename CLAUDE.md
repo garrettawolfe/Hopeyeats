@@ -21,7 +21,7 @@ There is no lint script. `npm run typecheck`, `npm test` and `npm run build` mus
 | Platform | Monitoring | Booking |
 |----------|-----------|---------|
 | **Resy** | Yes — venue calendar + `/4/find`, anonymous. Resy's bot protection (Imperva) can refuse the server; that is reported as "could not check", never as "no tables". | Yes — on the user's own Resy token: tap-to-book, auto-book (page open), scheduled snipe (QStash), drop-time Worker (Cloudflare). |
-| **SevenRooms** | Yes — public widget endpoint `api-yoa/availability/widget/range` (max 3 days per request). DoorDash-listed restaurants are SevenRooms venues, so they are covered here; DoorDash itself may show a different allocation. | No. Deep link to SevenRooms / DoorDash. |
+| **SevenRooms** | Yes — public widget endpoint `api-yoa/availability/widget/range` (exactly 1 or 3 days per request; anything else is refused). DoorDash-listed restaurants are SevenRooms venues, so they are covered here; DoorDash itself may show a different allocation. | No. Deep link to SevenRooms / DoorDash. |
 | **OpenTable** | Best effort. OpenTable normally blocks server requests; cards then say "blocked" and link out. The optional cookie sync is experimental and unproven. | No. Deep link. |
 
 The Live page's monitoring and auto-book run **only while it is open in a browser**. Background phone alerts (ntfy), scheduled snipes and the Worker run without one. Background alerts never book.

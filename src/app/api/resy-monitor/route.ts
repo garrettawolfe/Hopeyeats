@@ -501,7 +501,7 @@ export async function POST(request: Request) {
         // The background watcher may already have told this phone about a table.
         const topic = notificationConfig.ntfy?.topic;
         const phoneAlerts = topic
-          ? alerts.map((a) => ({ ...a, newSlots: a.newSlots.filter((s) => claimPush(topic, { venue: a.restaurant.id, date: s.date, time: s.time })) })).filter((a) => a.newSlots.length > 0)
+          ? alerts.map((a) => ({ ...a, newSlots: a.newSlots.filter((s) => claimPush(topic, { venue: a.restaurant.id, partySize, date: s.date, time: s.time })) })).filter((a) => a.newSlots.length > 0)
           : [];
         const nothing = { sent: [] as string[], failed: [] as string[] };
         const results = await Promise.all([
@@ -509,7 +509,7 @@ export async function POST(request: Request) {
           phoneAlerts.length > 0 ? sendNotifications({ ntfy: notificationConfig.ntfy }, phoneAlerts) : nothing,
         ]);
         if (topic && results[1].failed.length > 0) {
-          for (const a of phoneAlerts) for (const s of a.newSlots) releasePush(topic, { venue: a.restaurant.id, date: s.date, time: s.time });
+          for (const a of phoneAlerts) for (const s of a.newSlots) releasePush(topic, { venue: a.restaurant.id, partySize, date: s.date, time: s.time });
         }
         notifyResult = { sent: results.flatMap((r) => r.sent), failed: results.flatMap((r) => r.failed) };
       }

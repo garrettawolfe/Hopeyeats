@@ -24,7 +24,7 @@ export const ROUND_MS = 90_000;
 const RESY_PER_ROUND = 5;
 const SEVENROOMS_PER_ROUND = 2;
 const DATES_PER_CHECK = 3;
-const SEVENROOMS_DAYS = 14;
+const SEVENROOMS_DAYS = 15;
 const MAX_LINES = 6;
 /** Do not keep the page's polls waiting longer than this. */
 const RESY_BUDGET_MS = 45_000;
@@ -62,11 +62,11 @@ async function checkResy({ config, restaurant, memory }: Job): Promise<Checked> 
 
 async function checkSevenRooms({ config, restaurant }: Job): Promise<Checked> {
   const c = await checkSevenRoomsVenue(restaurant.sevenRoomsVenueId!, SEVENROOMS_DAYS, config.partySize);
-  // A partial answer does not say which dates failed, so it cannot be compared safely.
-  if (c.status !== "ok") return { ok: false, problem: c.status, refused: c.status === "blocked" };
+  if (c.status !== "ok" && c.status !== "partial") return { ok: false, problem: c.status, refused: c.status === "blocked" };
   const today = nyDateString();
-  const readDates = Array.from({ length: SEVENROOMS_DAYS }, (_, i) => addDays(today, i));
-  return { ok: true, seen: { slots: c.slots, readDates, soldOutDates: [], unopenedDates: [], horizon: readDates[readDates.length - 1] } };
+  const wanted = Array.from({ length: SEVENROOMS_DAYS }, (_, i) => addDays(today, i));
+  const readDates = c.readDates ?? [];
+  return { ok: true, seen: { slots: c.slots, readDates, soldOutDates: [], unopenedDates: wanted.filter((d) => !readDates.includes(d)), horizon: wanted[wanted.length - 1] } };
 }
 
 function alertFor(restaurant: Restaurant, partySize: number, fresh: Array<{ date: string; time: string }>) {
@@ -106,7 +106,7 @@ async function runJob(job: Job, check: (job: Job) => Promise<Checked>): Promise<
     if (!current || current.topic !== config.topic || signatureOf(current) !== signatureOf(config) || !current.restaurantIds.includes(restaurant.id)) {
       return { memory, refused: false, ok: true };
     }
-    const tables = next.fresh.map((s) => ({ venue: restaurant.id, ...s }));
+    const tables = next.fresh.map((s) => ({ venue: restaurant.id, partySize: config.partySize, ...s }));
     const unsent = tables.filter((t) => claimPush(config.topic, t));
     const sent = unsent.length === 0 || (await sendNtfyMessage({ topic: config.topic }, alertFor(restaurant, config.partySize, unsent)));
     if (!sent) unsent.forEach((t) => releasePush(config.topic, t));

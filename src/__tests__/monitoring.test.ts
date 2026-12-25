@@ -215,7 +215,7 @@ describe("SevenRooms / OpenTable parsing", () => {
     expect(parseSevenRoomsAvailability({ data: { availability: {} } }, 2)).toEqual([]);
   });
   it("builds the verified SevenRooms range URL (MM-DD-YYYY, at most 3 days)", () => {
-    const url = new URL(sevenRoomsRangeUrl("tokyorecordbar", "2026-12-27", 14, 4));
+    const url = new URL(sevenRoomsRangeUrl("tokyorecordbar", "2026-12-27", 4));
     expect(url.pathname).toBe("/api-yoa/availability/widget/range");
     expect(url.searchParams.get("start_date")).toBe("12-27-2026");
     expect(url.searchParams.get("num_days")).toBe("3");

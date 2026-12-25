@@ -56,6 +56,9 @@ export function useBackgroundAlerts(
     partySize: settings.partySize,
     filters: { preferredDays: settings.preferredDays, dayTimeWindows: settings.dayTimeWindows, blackoutDates: settings.blackoutDates },
   }, [settings, monitoredIds]);
+  const ntfyOnRef = useRef(false);
+  ntfyOnRef.current = settings?.ntfyEnabled === true;
+  const [savesDone, setSavesDone] = useState(0);
   const mineRef = useRef(mine);
   mineRef.current = mine;
   /** what this device last had in step with the server; null = take the next value as the starting point */
@@ -76,8 +79,8 @@ export function useBackgroundAlerts(
       if (s.error && s.available !== false) return;
       const now = mineRef.current;
       const nothingUnsaved = !synced.current || !now || sameWatchSettings(synced.current, now);
-      if (s.enabled && s.topic && now && s.topic !== now.topic && nothingUnsaved) {
-        // Set up elsewhere: use the topic the phone is already subscribed to.
+      if (s.enabled && s.topic && now && (s.topic !== now.topic || !ntfyOnRef.current) && nothingUnsaved) {
+        // Set up elsewhere: use the topic the phone is already subscribed to, and keep the off switch visible.
         synced.current = null;
         updateSettings({ ntfyEnabled: true, ntfyTopic: s.topic });
       }
@@ -103,9 +106,10 @@ export function useBackgroundAlerts(
       synced.current = mine;
       setMessage(null);
       setStatus(result);
+      setSavesDone((n) => n + 1); // compare again: something may have changed while this was saving
     }, SAVE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [mine, enabled, call]);
+  }, [mine, enabled, call, savesDone]);
 
   const act = async (method: string, okText: string, body?: unknown) => {
     setBusy(true);

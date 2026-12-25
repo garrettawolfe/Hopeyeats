@@ -95,7 +95,7 @@ async function main() {
       console.log(`✗ ${r.name}: no SevenRooms venue id in the data file`);
       continue;
     }
-    const res = await getJson(sevenRoomsRangeUrl(r.sevenRoomsVenueId, today, 3, 2), { "User-Agent": UA, Accept: "application/json" }, 1);
+    const res = await getJson(sevenRoomsRangeUrl(r.sevenRoomsVenueId, today, 2), { "User-Agent": UA, Accept: "application/json" }, 1);
     const ok = res.status === 200 && Boolean((res.data as { data?: { availability?: unknown } } | null)?.data?.availability);
     if (!ok) problems.push(`${r.id}: SevenRooms does not recognise "${r.sevenRoomsVenueId}" (HTTP ${res.status})`);
     console.log(`${ok ? "✓" : "✗"} ${r.name}: ${r.sevenRoomsVenueId}`);

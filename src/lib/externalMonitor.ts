@@ -26,6 +26,8 @@ export interface ExternalSlot {
 export interface ExternalCheck {
   status: ExternalStatus;
   slots: ExternalSlot[];
+  /** dates that were really answered, when the check covers a range */
+  readDates?: string[];
   /** short human explanation for anything other than ok */
   message?: string;
 }
@@ -51,12 +53,12 @@ function dedupeSort(slots: ExternalSlot[]): ExternalSlot[] {
 
 // ─── SevenRooms ──────────────────────────────────────────────────────────────
 // Public widget endpoint (the one sevenrooms.com/reservations/<slug> itself
-// calls). Verified 2026-12 against live venues: at most 3 days per request,
+// calls). Verified 2026-12 against live venues: exactly 1 or 3 days per request (2 was accepted until 2026-12-25, now 400),
 // start_date is MM-DD-YYYY, an unknown slug answers 400 "no venue provided".
 
-export const SEVENROOMS_MAX_DAYS_PER_REQUEST = 3;
+export const SEVENROOMS_DAYS_PER_REQUEST = 3;
 
-export function sevenRoomsRangeUrl(venueSlug: string, startDate: string, numDays: number, partySize: number): string {
+export function sevenRoomsRangeUrl(venueSlug: string, startDate: string, partySize: number): string {
   const [y, m, d] = startDate.split("-");
   const params = new URLSearchParams({
     venue: venueSlug,
@@ -64,7 +66,7 @@ export function sevenRoomsRangeUrl(venueSlug: string, startDate: string, numDays
     party_size: String(partySize),
     halo_size_interval: "16", // ±4 hours around 19:00
     start_date: `${m}-${d}-${y}`,
-    num_days: String(Math.min(Math.max(numDays, 1), SEVENROOMS_MAX_DAYS_PER_REQUEST)),
+    num_days: String(SEVENROOMS_DAYS_PER_REQUEST),
     channel: "SEVENROOMS_WIDGET",
   });
   return `https://www.sevenrooms.com/api-yoa/availability/widget/range?${params}`;

@@ -76,6 +76,7 @@ const saved = { ...process.env };
 let kv: FakeKV;
 let tables: Record<number, string[]>; // Resy venue → times on FRIDAY
 let srTimes: string[];
+let srBadStart: string;
 let resyDown: boolean;
 let ntfyDown: boolean;
 let pushes: Array<{ url: string; title: string; body: string; click: string }>;
@@ -88,7 +89,7 @@ beforeEach(() => {
   setRedisForTests((kv = new FakeKV()));
   _resetResyPace();
   _resetPushDedupe();
-  tables = {}; srTimes = []; resyDown = false; ntfyDown = false; pushes = []; resyCalls = []; booked = 0;
+  tables = {}; srTimes = []; srBadStart = ""; resyDown = false; ntfyDown = false; pushes = []; resyCalls = []; booked = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: unknown, init?: { body?: string; headers?: Record<string, string> }) => {
     const u = new URL(String(input));
     if (u.host === "ntfy.sh") {
@@ -110,6 +111,9 @@ beforeEach(() => {
     if (u.host === "www.sevenrooms.com") {
       const [m, d, y] = u.searchParams.get("start_date")!.split("-");
       const start = `${y}-${m}-${d}`;
+      // The real endpoint refuses anything but 1 or 3 days.
+      if (!["1", "3"].includes(u.searchParams.get("num_days")!)) return json({ msg: "invalid num_days" }, 400);
+      if (start === srBadStart) return json({}, 500);
       const inRange = FRIDAY >= start && FRIDAY < addDays(start, Number(u.searchParams.get("num_days")));
       return json({ data: { availability: inRange ? { [FRIDAY]: [{ times: srTimes.map((t) => ({ type: "book", access_persistent_id: "a", time_iso: `${FRIDAY} ${t}:00` })) }] } : {} } });
     }
@@ -214,7 +218,8 @@ describe("background rounds", () => {
     await watch();
     await round();
     tables[LILIA] = ["19:00", "20:00"];
-    claimPush("eats-test-topic", { venue: "lilia", date: FRIDAY, time: "19:00" });
+    claimPush("eats-test-topic", { venue: "lilia", partySize: 2, date: FRIDAY, time: "19:00" });
+    claimPush("eats-test-topic", { venue: "lilia", partySize: 4, date: FRIDAY, time: "20:00" }); // another party size is another table
     await round();
     expect(pushes).toHaveLength(1);
     expect(pushes[0].body).toMatch(/8:00 PM/);
@@ -252,6 +257,26 @@ describe("background rounds", () => {
     await round();
     expect(pushes).toHaveLength(1);
     expect(pushes[0].click).toContain("sevenrooms.com");
+  });
+
+  it("still alerts for SevenRooms dates it could read when another chunk fails", async () => {
+    await watch({ restaurantIds: ["pearlbox"] });
+    srBadStart = addDays(nyDateString(), 12);
+    if (FRIDAY >= srBadStart) srBadStart = nyDateString();
+    await round();
+    srTimes = ["20:00"];
+    await round();
+    expect(pushes).toHaveLength(1);
+  });
+
+  it("does not announce old SevenRooms tables on dates it could not read before", async () => {
+    await watch({ restaurantIds: ["pearlbox"] });
+    srTimes = ["20:00"];
+    for (let i = 0; i < 15; i += 3) if (FRIDAY >= addDays(nyDateString(), i)) srBadStart = addDays(nyDateString(), i);
+    await round();
+    srBadStart = "";
+    await round();
+    expect(pushes).toHaveLength(0);
   });
 
   it("checks at most five Resy restaurants a round, longest-waiting first", async () => {

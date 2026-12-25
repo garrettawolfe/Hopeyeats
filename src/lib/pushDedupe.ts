@@ -10,11 +10,12 @@ const pushed: Map<string, number> = (store.__hopeyeatsPushed ??= new Map());
 
 export interface PushedTable {
   venue: string;
+  partySize: number;
   date: string;
   time: string;
 }
 
-const keyFor = (topic: string, t: PushedTable) => `${topic}|${t.venue}|${t.date}|${t.time}`;
+const keyFor = (topic: string, t: PushedTable) => `${topic}|${t.venue}|${t.partySize}|${t.date}|${t.time}`;
 
 /** True the first time a table is claimed for a topic within the hour. */
 export function claimPush(topic: string, table: PushedTable, now: number = Date.now()): boolean {

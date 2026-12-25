@@ -2,7 +2,7 @@
 
 import {
   BROWSER_UA,
-  SEVENROOMS_MAX_DAYS_PER_REQUEST,
+  SEVENROOMS_DAYS_PER_REQUEST,
   classifyHttpFailure,
   parseSevenRoomsAvailability,
   sevenRoomsRangeUrl,
@@ -16,9 +16,9 @@ const REQUEST_TIMEOUT_MS = 8000;
 
 type RangeOutcome = { ok: true; slots: ExternalSlot[] } | { ok: false; reason: "blocked" | "error" | "unknown_venue" };
 
-async function fetchRange(venueSlug: string, startDate: string, numDays: number, partySize: number): Promise<RangeOutcome> {
+async function fetchRange(venueSlug: string, startDate: string, partySize: number): Promise<RangeOutcome> {
   try {
-    const res = await fetch(sevenRoomsRangeUrl(venueSlug, startDate, numDays, partySize), {
+    const res = await fetch(sevenRoomsRangeUrl(venueSlug, startDate, partySize), {
       headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
@@ -37,16 +37,17 @@ async function fetchRange(venueSlug: string, startDate: string, numDays: number,
 export async function checkSevenRoomsVenue(venueSlug: string, daysAhead: number, partySize: number): Promise<ExternalCheck> {
   const today = nyDateString();
   const outcomes: Array<{ ok: true; slots: ExternalSlot[] } | { ok: false; reason: "blocked" | "error" }> = [];
-  for (let offset = 0; offset < daysAhead; offset += SEVENROOMS_MAX_DAYS_PER_REQUEST) {
-    const numDays = Math.min(SEVENROOMS_MAX_DAYS_PER_REQUEST, daysAhead - offset);
-    const outcome = await fetchRange(venueSlug, addDays(today, offset), numDays, partySize);
+  const readDates: string[] = [];
+  for (let offset = 0; offset < daysAhead; offset += SEVENROOMS_DAYS_PER_REQUEST) {
+    const outcome = await fetchRange(venueSlug, addDays(today, offset), partySize);
     if (!outcome.ok && outcome.reason === "unknown_venue") {
       return { status: "unknown_venue", slots: [], message: "SevenRooms does not recognise this venue id." };
     }
     outcomes.push(outcome as (typeof outcomes)[number]);
+    if (outcome.ok) for (let i = 0; i < SEVENROOMS_DAYS_PER_REQUEST; i++) readDates.push(addDays(today, offset + i));
     // Stop at the first refusal rather than pushing on.
     if (!outcome.ok && outcome.reason === "blocked") break;
     await new Promise((r) => setTimeout(r, 200));
   }
-  return summariseDateOutcomes(outcomes);
+  return { ...summariseDateOutcomes(outcomes), readDates };
 }

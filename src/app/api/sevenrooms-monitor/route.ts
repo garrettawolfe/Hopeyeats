@@ -5,7 +5,7 @@ import { checkSevenRoomsVenue } from "@/lib/sevenRoomsCheck";
 
 export const maxDuration = 60;
 
-const MAX_DAYS = 14;
+const MAX_DAYS = 15;
 
 /**
  * POST /api/sevenrooms-monitor
