@@ -2,12 +2,17 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { restaurants } from "@/data/restaurants";
-import type { NotifyRecord } from "@/lib/scheduledSnipes";
-import AppNav from "@/components/AppNav";
+import type { NotifyRecord } from "@/lib/notifyRecords";
+import AppShell from "@/components/AppShell";
+import AuthGate, { useSession } from "@/components/AuthGate";
 import LogPanel from "@/components/LogPanel";
 import type { LogEntry } from "@/components/LogPanel";
-import { loadSettings, getActiveProfile } from "@/components/SettingsDrawer";
-import type { DayTimeWindow } from "@/components/SettingsDrawer";
+import ResyConnectCard from "@/components/ResyConnectCard";
+import { apiFetch } from "@/lib/clientApi";
+import { nyDateString, addDays, weekdayOf } from "@/lib/nyTime";
+import { loadSettings } from "@/lib/settings";
+import type { DayTimeWindow } from "@/lib/settings";
+import { useResyAuth } from "@/lib/useResyAuth";
 
 const resyRestaurants = restaurants.filter(
   (r) => r.resyVenueId && (r.reservationMethod === "resy" || r.reservationMethod === "both"),
@@ -22,19 +27,13 @@ const BRUNCH_TIMES = new Set(["11:30", "12:00", "12:30", "13:00", "13:30", "14:0
 const DOW_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const DOW_FULL = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 
+/** The next `count` dates on the New York calendar (restaurants' local dates). */
 function getUpcomingDays(count: number): { iso: string; dow: number }[] {
-  const days: { iso: string; dow: number }[] = [];
-  const now = new Date();
-  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate()); // local midnight
-  for (let i = 0; i < count; i++) {
-    const d = new Date(base);
-    d.setDate(base.getDate() + i);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    days.push({ iso: `${y}-${m}-${dd}`, dow: d.getDay() });
-  }
-  return days;
+  const today = nyDateString();
+  return Array.from({ length: count }, (_, i) => {
+    const iso = addDays(today, i);
+    return { iso, dow: weekdayOf(iso) };
+  });
 }
 
 function fmt12h(t: string): string {
@@ -61,7 +60,19 @@ function fmtDay(iso: string) {
 type NotifyResult = { restaurantId: string; restaurantName: string; date: string; time?: string; success: boolean; error?: string };
 
 export default function NotifyPage() {
-  const [authToken, setAuthToken] = useState("");
+  return (
+    <AuthGate>
+      <NotifyInner />
+    </AuthGate>
+  );
+}
+
+function NotifyInner() {
+  const { user } = useSession();
+  const [profileReady, setProfileReady] = useState(false);
+  const resy = useResyAuth(profileReady ? user : null);
+  const authToken = resy.authToken ?? "";
+  const [formError, setFormError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [selectedDates, setSelectedDates] = useState<Set<string>>(new Set());
   const [selectedTimes, setSelectedTimes] = useState<Set<string>>(new Set(["19:00", "19:30"]));
@@ -78,17 +89,16 @@ export default function NotifyPage() {
   const upcomingDays = getUpcomingDays(21);
 
   useEffect(() => {
-    const profile = getActiveProfile() ?? undefined;
-    const s = loadSettings(profile);
-    setAuthToken(s.resyAuthToken ?? "");
+    const s = loadSettings(user);
     setPartySize(s.partySize ?? 2);
     if (s.dayTimeWindows) setDayTimeWindows(s.dayTimeWindows);
-  }, []);
+    setProfileReady(true);
+  }, [user]);
 
   const fetchRecords = useCallback(async () => {
     setLoadingRecords(true);
     try {
-      const res = await fetch("/api/resy-notify");
+      const res = await apiFetch("/api/resy-notify");
       const data = await res.json();
       setRecords(data.records ?? []);
     } catch {
@@ -117,27 +127,15 @@ export default function NotifyPage() {
   };
 
   const applyWeekend = (offset: 0 | 1) => {
-    const today = new Date();
-    // Use local midnight to avoid UTC offset shifting the date
-    const base = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const day = base.getDay();
-    const daysToFri = ((5 - day + 7) % 7) + offset * 7;
-    const isoDate = (d: Date) => {
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, "0");
-      const dd = String(d.getDate()).padStart(2, "0");
-      return `${y}-${m}-${dd}`;
-    };
-    const fri = new Date(base); fri.setDate(base.getDate() + daysToFri);
-    const sat = new Date(base); sat.setDate(base.getDate() + daysToFri + 1);
-    const sun = new Date(base); sun.setDate(base.getDate() + daysToFri + 2);
-    setSelectedDates(new Set([fri, sat, sun].map(isoDate)));
+    const today = nyDateString();
+    const daysToFri = ((5 - weekdayOf(today) + 7) % 7) + offset * 7;
+    setSelectedDates(new Set([0, 1, 2].map((n) => addDays(today, daysToFri + n))));
   };
 
   // When "use my windows" is on, compute effective times for a given date
   function timesForDate(iso: string): string[] {
     if (!useTimeWindows) return Array.from(selectedTimes);
-    const dow = DOW_FULL[new Date(iso + "T12:00:00").getDay()];
+    const dow = DOW_FULL[weekdayOf(iso)];
     const w = dayTimeWindows[dow];
     if (!w) return Array.from(selectedTimes);
     // Return all TIME_SLOTS within [start, end]
@@ -168,12 +166,13 @@ export default function NotifyPage() {
   }
 
   const handleSubmit = async () => {
+    setFormError(null);
     if (!authToken) {
-      alert("No auth token — open Settings in the nav to connect your Resy account.");
+      setFormError("Connect your Resy account first (top of this page).");
       return;
     }
     if (selectedIds.size === 0 || selectedDates.size === 0 || selectedTimes.size === 0) {
-      alert("Select at least one restaurant, one date, and one time.");
+      setFormError("Select at least one restaurant, one date, and one time.");
       return;
     }
 
@@ -201,7 +200,7 @@ export default function NotifyPage() {
           allLogs.push({ ts: new Date().toLocaleTimeString("en-US", { hour12: false }).slice(0, 8), level: "info", msg: `Batch ${b + 1}/${batches.length} — ${batches[b].length} restaurants` });
           setLogEntries([...allLogs]);
         }
-        const res = await fetch("/api/resy-notify", {
+        const res = await apiFetch("/api/resy-notify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -212,15 +211,19 @@ export default function NotifyPage() {
             authToken,
           }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setFormError(data.error ?? `Request failed (HTTP ${res.status})`);
+          break;
+        }
         allResults.push(...(data.results ?? []));
         allLogs.push(...parseLogs(data.serverLogs ?? []));
         setResults([...allResults]);
         setLogEntries([...allLogs]);
       }
       await fetchRecords();
-    } catch (err) {
-      alert("Error placing notifies: " + String(err));
+    } catch {
+      setFormError("Could not reach the server. Some requests may not have been placed.");
     } finally {
       setLoading(false);
     }
@@ -228,7 +231,7 @@ export default function NotifyPage() {
 
   const handleDelete = async (id: string) => {
     try {
-      await fetch("/api/resy-notify", {
+      await apiFetch("/api/resy-notify", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id }),
@@ -243,7 +246,7 @@ export default function NotifyPage() {
     const failed = records.filter((r) => r.status === "failed");
     await Promise.allSettled(
       failed.map((r) =>
-        fetch("/api/resy-notify", {
+        apiFetch("/api/resy-notify", {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: r.id }),
@@ -257,19 +260,20 @@ export default function NotifyPage() {
   const failed = results?.filter((r) => !r.success).length ?? 0;
 
   return (
-    <div className="min-h-screen bg-[#FAF7F2]">
-      <header className="sticky top-0 z-30 bg-charcoal text-white">
-        <div className="max-w-4xl mx-auto px-3 sm:px-6 py-3 sm:py-4">
-          <h1 className="font-serif text-xl sm:text-2xl tracking-tight">WolfePack Eats</h1>
-          <p className="text-stone-400 text-[10px] sm:text-xs mt-0.5">Notify Mode</p>
-        </div>
-        <AppNav />
-      </header>
-
+    <AppShell subtitle="Notify" maxWidth="max-w-4xl">
       <main className="max-w-4xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
-        <p className="text-gray-600 text-sm mb-4">
-          Mass-place Resy &quot;Notify Me&quot; requests. Resy will email you when a table opens.
+        <h1 className="sr-only">Place Resy Notify requests</h1>
+        <p className="text-gray-700 text-sm mb-4">
+          Places Resy&apos;s own &quot;Notify Me&quot; requests on your account, in bulk. Resy then alerts you itself (app push / email) when a table opens — that works even when this site is closed.
+          Resy sometimes refuses these requests from a server; each result below says whether it was placed.
         </p>
+
+        {!resy.isConnected && resy.state.status !== "checking" && (
+          <section aria-label="Connect Resy" className="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-xl">
+            <p className="text-sm font-medium text-amber-900 mb-3">Connect your Resy account to place notifies.</p>
+            <ResyConnectCard resy={resy} />
+          </section>
+        )}
 
         {/* Date Selection */}
         <section className="bg-white rounded-xl border border-gray-200 p-5 mb-4">
@@ -277,7 +281,7 @@ export default function NotifyPage() {
             <h2 className="font-semibold text-gray-900">
               Dates{" "}
               {selectedDates.size > 0 && (
-                <span className="text-orange-500 font-normal text-sm">({selectedDates.size} selected)</span>
+                <span className="text-orange-700 font-normal text-sm">({selectedDates.size} selected)</span>
               )}
             </h2>
             <div className="flex gap-2">
@@ -314,18 +318,21 @@ export default function NotifyPage() {
                 return (
                   <button
                     key={iso}
+                    type="button"
+                    aria-pressed={active}
+                    aria-label={formatDate(iso)}
                     onClick={() => toggleDate(iso)}
                     className={`flex flex-col items-center w-12 py-2 rounded-xl text-xs font-medium transition-all border ${
                       active
-                        ? "bg-orange-500 text-white border-orange-500 shadow-sm scale-105"
+                        ? "bg-orange-600 text-white border-orange-600 shadow-sm scale-105"
                         : isWeekend
                           ? "bg-orange-50 text-orange-700 border-orange-200 hover:bg-orange-100"
                           : "bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100"
                     }`}
                   >
-                    <span className="text-[10px] opacity-75">{DOW_SHORT[dow]}</span>
+                    <span className="text-[11px]">{DOW_SHORT[dow]}</span>
                     <span className="text-base font-bold leading-tight">{day}</span>
-                    <span className="text-[9px] opacity-60">{month}/{String(day).padStart(2,"0")}</span>
+                    <span className="text-[10px]">{month}/{String(day).padStart(2,"0")}</span>
                   </button>
                 );
               })}
@@ -340,10 +347,13 @@ export default function NotifyPage() {
             {[1, 2, 3, 4, 5, 6].map((size) => (
               <button
                 key={size}
+                type="button"
+                aria-pressed={partySize === size}
+                aria-label={`Party of ${size}`}
                 onClick={() => setPartySize(size)}
                 className={`w-10 h-10 rounded-lg text-sm font-medium transition-colors ${
                   partySize === size
-                    ? "bg-orange-500 text-white shadow-sm"
+                    ? "bg-orange-600 text-white shadow-sm"
                     : "bg-gray-100 text-gray-700 hover:bg-gray-200"
                 }`}
               >
@@ -359,7 +369,7 @@ export default function NotifyPage() {
             <h2 className="font-semibold text-gray-900">
               Time Slots{" "}
               {selectedTimes.size > 0 && !useTimeWindows && (
-                <span className="text-orange-500 font-normal text-sm">({selectedTimes.size} selected)</span>
+                <span className="text-orange-700 font-normal text-sm">({selectedTimes.size} selected)</span>
               )}
             </h2>
             {Object.keys(dayTimeWindows).length > 0 && (
@@ -367,7 +377,7 @@ export default function NotifyPage() {
                 onClick={() => setUseTimeWindows((v) => !v)}
                 className={`text-xs px-2.5 py-1 rounded-full transition-colors ${
                   useTimeWindows
-                    ? "bg-orange-500 text-white"
+                    ? "bg-orange-600 text-white"
                     : "bg-gray-100 text-gray-600 hover:bg-gray-200"
                 }`}
               >
@@ -378,14 +388,14 @@ export default function NotifyPage() {
 
           {useTimeWindows ? (
             <div className="space-y-1.5">
-              <p className="text-xs text-gray-400 mb-2">Times are drawn from your settings windows per day of week.</p>
+              <p className="text-xs text-gray-600 mb-2">Times are drawn from your settings windows per day of week.</p>
               {Object.entries(dayTimeWindows).map(([day, w]) => (
                 <div key={day} className="flex items-center gap-2 text-sm">
                   <span className="capitalize text-gray-500 w-24">{day}</span>
                   <span className="text-orange-600 font-medium">{w.start}</span>
-                  <span className="text-gray-400">–</span>
+                  <span className="text-gray-600">–</span>
                   <span className="text-orange-600 font-medium">{w.end}</span>
-                  <span className="text-gray-400 text-xs">
+                  <span className="text-gray-600 text-xs">
                     ({TIME_SLOTS.filter((t) => t >= w.start && t <= w.end).length} slots)
                   </span>
                 </div>
@@ -415,7 +425,7 @@ export default function NotifyPage() {
                   Brunch (11:30 AM–2:30 PM)
                 </button>
               </div>
-              <p className="text-xs text-gray-400 mb-2">Or pick manually — a notify is placed for each selected time.</p>
+              <p className="text-xs text-gray-600 mb-2">Or pick manually — a notify is placed for each selected time.</p>
               <div className="flex gap-2 flex-wrap">
                 {TIME_SLOTS.map((t) => {
                   const isDinner = DINNER_TIMES.has(t);
@@ -423,12 +433,14 @@ export default function NotifyPage() {
                   return (
                     <button
                       key={t}
+                      type="button"
+                      aria-pressed={selectedTimes.has(t)}
                       onClick={() => toggleTime(t)}
                       className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-all border ${
                         selectedTimes.has(t)
                           ? isDinner ? "bg-indigo-600 text-white border-indigo-600 shadow-sm"
                             : isBrunch ? "bg-amber-500 text-white border-amber-500 shadow-sm"
-                            : "bg-orange-500 text-white border-orange-500 shadow-sm"
+                            : "bg-orange-600 text-white border-orange-600 shadow-sm"
                           : "bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100"
                       }`}
                     >
@@ -446,7 +458,7 @@ export default function NotifyPage() {
           <div className="flex items-center justify-between gap-2 mb-3">
             <h2 className="font-semibold text-gray-900 min-w-0">
               Restaurants{" "}
-              <span className="text-gray-400 font-normal text-sm">({selectedIds.size} selected)</span>
+              <span className="text-gray-600 font-normal text-sm">({selectedIds.size} selected)</span>
             </h2>
             <div className="flex gap-2 flex-shrink-0">
               <button
@@ -465,7 +477,8 @@ export default function NotifyPage() {
           </div>
 
           <input
-            type="text"
+            type="search"
+            aria-label="Search restaurants"
             placeholder="Search restaurants..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -476,6 +489,8 @@ export default function NotifyPage() {
             {filteredRestaurants.map((r) => (
               <button
                 key={r.id}
+                type="button"
+                aria-pressed={selectedIds.has(r.id)}
                 onClick={() => {
                   setSelectedIds((prev) => {
                     const next = new Set(prev);
@@ -492,7 +507,7 @@ export default function NotifyPage() {
                 <span
                   className={`w-4 h-4 rounded border flex-shrink-0 flex items-center justify-center text-[10px] font-bold ${
                     selectedIds.has(r.id)
-                      ? "bg-orange-500 border-orange-500 text-white"
+                      ? "bg-orange-500 border-orange-600 text-white"
                       : "border-gray-300 bg-white"
                   }`}
                 >
@@ -513,10 +528,12 @@ export default function NotifyPage() {
             {totalRequests} requests — will run in {batchCount} batches automatically.
           </div>
         )}
+        {formError && <p role="alert" className="mb-3 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl px-4 py-2">{formError}</p>}
         <button
+          type="button"
           onClick={handleSubmit}
-          disabled={loading || selectedIds.size === 0 || selectedDates.size === 0 || selectedTimes.size === 0}
-          className="w-full py-3 bg-orange-500 text-white font-semibold rounded-xl hover:bg-orange-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors mb-4"
+          disabled={loading || !authToken || selectedIds.size === 0 || selectedDates.size === 0 || selectedTimes.size === 0}
+          className="w-full py-3 bg-orange-600 text-white font-semibold rounded-xl hover:bg-orange-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors mb-4"
         >
           {loading
             ? `Placing notifies${batchCount > 1 ? ` (${batchCount} batches)` : ""}...`
@@ -535,16 +552,14 @@ export default function NotifyPage() {
               {results.map((r, i) => (
                 <div
                   key={i}
-                  className={`flex items-center justify-between px-3 py-2 rounded-lg text-sm ${
-                    r.success ? "bg-green-50 text-green-900" : "bg-red-50 text-red-900"
-                  }`}
+                  className={`px-3 py-2 rounded-lg text-sm ${r.success ? "bg-green-50 text-green-900" : "bg-red-50 text-red-900"}`}
                 >
-                  <span className="font-medium truncate max-w-[140px]">{r.restaurantName}</span>
-                  <span className="text-xs opacity-70">{formatDate(r.date)}</span>
-                  {r.time && <span className="text-xs opacity-70">{fmt12h(r.time)}</span>}
-                  <span className="text-xs">
-                    {r.success ? "✓ placed" : `✗ ${r.error?.slice(0, 30) ?? "failed"}`}
-                  </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium truncate min-w-0 flex-1">{r.restaurantName}</span>
+                    <span className="text-xs shrink-0">{formatDate(r.date)}{r.time ? ` ${fmt12h(r.time)}` : ""}</span>
+                    <span className="text-xs shrink-0">{r.success ? "✓ placed" : "✗ not placed"}</span>
+                  </div>
+                  {!r.success && r.error && <p className="text-xs mt-0.5 break-words">{r.error}</p>}
                 </div>
               ))}
             </div>
@@ -562,22 +577,24 @@ export default function NotifyPage() {
         <section className="bg-white rounded-xl border border-gray-200 p-5">
           <div className="flex items-center justify-between mb-3">
             <h2 className="font-semibold text-gray-900">
-              Pending Notifies{" "}
-              <span className="text-gray-400 font-normal text-sm">({records.length})</span>
+              Notify log{" "}
+              <span className="text-gray-600 font-normal text-sm">({records.length})</span>
             </h2>
             <div className="flex items-center gap-2">
               {records.some((r) => r.status === "failed") && (
                 <button
+                  type="button"
                   onClick={handleClearFailed}
-                  className="text-xs text-red-500 hover:text-red-700 transition-colors"
+                  className="text-xs text-red-700 hover:text-red-900 underline px-2 py-1.5"
                 >
                   Clear failed ({records.filter((r) => r.status === "failed").length})
                 </button>
               )}
               <button
+                type="button"
                 onClick={fetchRecords}
                 disabled={loadingRecords}
-                className="text-xs text-gray-500 hover:text-gray-700 transition-colors"
+                className="text-xs text-gray-700 hover:text-gray-900 underline px-2 py-1.5"
               >
                 {loadingRecords ? "Loading..." : "Refresh"}
               </button>
@@ -585,7 +602,7 @@ export default function NotifyPage() {
           </div>
 
           {records.length === 0 ? (
-            <p className="text-gray-400 text-sm">No notifies placed yet.</p>
+            <p className="text-gray-600 text-sm">No notifies placed yet.</p>
           ) : (
             <div className="space-y-1 max-h-72 overflow-y-auto">
               {records.map((rec) => (
@@ -597,20 +614,23 @@ export default function NotifyPage() {
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="font-medium text-gray-800 truncate">{rec.restaurantName}</span>
-                    <span className="text-gray-500 text-xs flex-shrink-0">{formatDate(rec.date)}</span>
-                    <span className="text-gray-400 text-xs flex-shrink-0">· {rec.partySize}p</span>
+                    <span className="text-gray-600 text-xs flex-shrink-0">{formatDate(rec.date)}{rec.time ? ` ${fmt12h(rec.time)}` : ""}</span>
+                    <span className="text-gray-600 text-xs flex-shrink-0">· {rec.partySize}p</span>
                   </div>
                   <div className="flex items-center gap-3 flex-shrink-0">
                     <span
-                      className={`text-xs ${rec.status === "placed" ? "text-green-600" : "text-red-500"}`}
+                      title={rec.error}
+                      className={`text-xs ${rec.status === "placed" ? "text-green-700" : "text-red-700"}`}
                     >
                       {rec.status}
                     </span>
                     <button
+                      type="button"
                       onClick={() => handleDelete(rec.id)}
-                      className="text-xs text-gray-400 hover:text-red-500 transition-colors"
+                      aria-label={`Remove ${rec.restaurantName} ${formatDate(rec.date)} from this log`}
+                      className="w-8 h-8 flex items-center justify-center text-gray-600 hover:text-red-600 transition-colors"
                     >
-                      ✕
+                      <span aria-hidden="true">✕</span>
                     </button>
                   </div>
                 </div>
@@ -619,6 +639,6 @@ export default function NotifyPage() {
           )}
         </section>
       </main>
-    </div>
+    </AppShell>
   );
 }

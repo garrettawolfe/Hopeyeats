@@ -1,0 +1,302 @@
+/**
+ * The snipe loop: poll a few restaurant × date pairs around a drop time and
+ * book the first acceptable slot — at most once.
+ *
+ * Safety properties (each has a test):
+ *  - Never books a slot outside the requested times ± radius.
+ *  - Never books when the account already has that venue+date, or another
+ *    reservation in the same meal period on that date.
+ *  - Books at most one table per run.
+ *  - If a booking request's outcome is unknown (timeout / 5xx), it does not
+ *    try another slot until Resy's reservation list says the first one did not
+ *    go through. If that cannot be determined, the run stops.
+ *  - A blocked or failed availability check is counted as such, never as
+ *    "no tables".
+ *
+ * All I/O goes through `deps`, so tests run it with fakes and a fake clock.
+ */
+
+import type { AvailabilitySlot, FindResult } from "@/lib/resyApi";
+import type { BookingResult, ReservationLookup, SlotDetails, SlotDetailsError } from "@/lib/resyBooking";
+import { getMealPeriod } from "@/lib/resyBooking";
+import { rankSlots } from "@/lib/slotSelection";
+
+export interface SnipeTarget {
+  id: string;
+  name: string;
+  resyVenueId: number;
+  resyUrl: string;
+}
+
+export interface SnipeParams {
+  targets: SnipeTarget[];
+  dates: string[];
+  preferredTimes: string[];
+  timeRadius: number;
+  partySize: number;
+  authToken: string;
+  paymentMethodId: number;
+  /** Start polling at this instant (ms). The loop waits until then. */
+  startAtMs: number;
+  /** Stop polling at this instant (ms). */
+  deadlineMs: number;
+}
+
+export interface SnipeDeps {
+  find: (venueId: number, date: string, partySize: number, authToken: string) => Promise<FindResult>;
+  parse: (result: FindResult & { ok: true }, target: SnipeTarget, partySize: number) => AvailabilitySlot[];
+  details: (authToken: string, configToken: string, date: string, partySize: number) => Promise<SlotDetails | SlotDetailsError>;
+  book: (authToken: string, bookToken: string, paymentMethodId: number) => Promise<BookingResult>;
+  /** Must bypass caches when `fresh` is true. */
+  reservations: (authToken: string, fresh: boolean) => Promise<ReservationLookup>;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  /** Called every few seconds; return true to stop (e.g. the snipe was cancelled). */
+  shouldAbort?: () => Promise<boolean>;
+  log?: (msg: string) => void;
+}
+
+export interface SnipeBooking {
+  restaurantId: string;
+  restaurantName: string;
+  date: string;
+  time: string;
+  reservationId?: string;
+}
+
+export interface SnipeOutcome {
+  booked: boolean;
+  booking?: SnipeBooking;
+  /** true when a booking request was sent and we could not confirm either way */
+  uncertain?: boolean;
+  attempts: number;
+  elapsedMs: number;
+  counts: {
+    checksOk: number;
+    checksBlocked: number;
+    checksRateLimited: number;
+    checksFailed: number;
+    venueNotFound: number;
+    slotsSeen: number;
+    slotsAcceptable: number;
+    detailsFailed: number;
+    bookFailed: number;
+  };
+  /** One human-readable line, honest about why nothing was booked. */
+  summary: string;
+}
+
+const POLL_PAUSE_MS = 300;
+const STAGGER_MS = 150;
+const MAX_DETAILS_PER_ROUND = 3;
+const ABORT_CHECK_EVERY_MS = 5000;
+
+function describeNoBooking(o: SnipeOutcome["counts"], attempts: number, elapsedMs: number): string {
+  const secs = Math.round(elapsedMs / 1000);
+  const totalChecks = o.checksOk + o.checksBlocked + o.checksRateLimited + o.checksFailed + o.venueNotFound;
+  if (totalChecks === 0) return `No booking — the run ended before any availability check (${secs}s).`;
+  if (o.checksOk === 0) {
+    if (o.venueNotFound === totalChecks) return "No booking — Resy does not recognise this venue id (check the restaurant data).";
+    if (o.checksBlocked > 0) return `No booking — every availability check was refused by Resy's bot protection (${o.checksBlocked} of ${totalChecks}). No tables were ever seen.`;
+    if (o.checksRateLimited > 0) return `No booking — Resy rate-limited every check (${o.checksRateLimited}). No tables were ever seen.`;
+    return `No booking — all ${totalChecks} availability checks failed (network/unknown errors).`;
+  }
+  const blockedNote = o.checksBlocked + o.checksRateLimited + o.checksFailed > 0
+    ? ` ${o.checksBlocked + o.checksRateLimited + o.checksFailed} of ${totalChecks} checks failed.`
+    : "";
+  if (o.slotsSeen === 0) return `No booking — no tables appeared in ${attempts} polls over ${secs}s.${blockedNote}`;
+  if (o.slotsAcceptable === 0) return `No booking — tables appeared (${o.slotsSeen} sightings) but none within your times.${blockedNote}`;
+  return `No booking — matching tables appeared but were taken first (${o.detailsFailed} lost at hold, ${o.bookFailed} at booking) in ${attempts} polls over ${secs}s.${blockedNote}`;
+}
+
+export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<SnipeOutcome> {
+  const log = deps.log ?? (() => {});
+  const counts: SnipeOutcome["counts"] = {
+    checksOk: 0, checksBlocked: 0, checksRateLimited: 0, checksFailed: 0, venueNotFound: 0,
+    slotsSeen: 0, slotsAcceptable: 0, detailsFailed: 0, bookFailed: 0,
+  };
+  const startedAt = deps.now();
+  let attempts = 0;
+  const finish = (partial: Partial<SnipeOutcome> & { summary: string }): SnipeOutcome => ({
+    booked: false,
+    attempts,
+    elapsedMs: deps.now() - startedAt,
+    counts,
+    ...partial,
+  });
+
+  if (params.preferredTimes.length === 0) {
+    return finish({ summary: "Not run — no dining times were selected." });
+  }
+
+  // ── Before the drop: what does the account already hold? ──────────────────
+  let lookup = await deps.reservations(params.authToken, true);
+  const conflictsWith = (venueId: number, date: string, time: string): string | null => {
+    for (const r of lookup.reservations) {
+      if (r.date !== date) continue;
+      if (r.venueId === venueId) return `already booked at ${r.venue || "this restaurant"} on ${date}`;
+      if (r.time && getMealPeriod(r.time) === getMealPeriod(time)) {
+        return `already have ${getMealPeriod(time)} at ${r.venue || "another restaurant"} on ${date}`;
+      }
+    }
+    return null;
+  };
+
+  let pairs = params.targets.flatMap((target) => params.dates.map((date) => ({ target, date })));
+  const skipped: string[] = [];
+  pairs = pairs.filter(({ target, date }) => {
+    // A pair is pointless if every requested time already conflicts.
+    const reasons = params.preferredTimes.map((t) => conflictsWith(target.resyVenueId, date, t));
+    if (reasons.every((r) => r !== null)) {
+      skipped.push(`${target.name} ${date}: ${reasons[0]}`);
+      return false;
+    }
+    return true;
+  });
+  if (pairs.length === 0) {
+    return finish({ summary: `Not run — ${skipped[0] ?? "nothing to snipe"}.` });
+  }
+
+  // ── Wait for the drop ─────────────────────────────────────────────────────
+  const wait = params.startAtMs - deps.now();
+  if (wait > 0) {
+    log(`waiting ${Math.round(wait / 1000)}s for the drop`);
+    await deps.sleep(wait);
+  }
+
+  const failedTokens = new Set<string>();
+  let lastAbortCheck = deps.now();
+
+  while (deps.now() < params.deadlineMs) {
+    attempts++;
+
+    if (deps.shouldAbort && deps.now() - lastAbortCheck >= ABORT_CHECK_EVERY_MS) {
+      lastAbortCheck = deps.now();
+      if (await deps.shouldAbort()) {
+        return finish({ summary: "Stopped — the snipe was cancelled." });
+      }
+    }
+
+    // Poll every pair, slightly staggered.
+    const results = await Promise.all(
+      pairs.map(async ({ target, date }, idx) => {
+        if (idx > 0) await deps.sleep(idx * STAGGER_MS);
+        let result: FindResult;
+        try {
+          result = await deps.find(target.resyVenueId, date, params.partySize, params.authToken);
+        } catch {
+          result = { ok: false, reason: "error" };
+        }
+        return { target, date, result };
+      }),
+    );
+
+    type Candidate = { slot: AvailabilitySlot; target: SnipeTarget; date: string };
+    const candidates: Candidate[] = [];
+    for (const { target, date, result } of results) {
+      if (!result.ok) {
+        if (result.reason === "blocked") counts.checksBlocked++;
+        else if (result.reason === "rate_limited") counts.checksRateLimited++;
+        else if (result.reason === "venue_not_found") counts.venueNotFound++;
+        else counts.checksFailed++;
+        continue;
+      }
+      counts.checksOk++;
+      const slots = deps.parse(result, target, params.partySize);
+      counts.slotsSeen += slots.length;
+      for (const slot of slots) {
+        if (!slot.configToken || failedTokens.has(slot.configToken)) continue;
+        // Use the slot's own date: never trust that Resy echoed the one we asked for.
+        if (slot.date !== date) continue;
+        candidates.push({ slot, target, date });
+      }
+    }
+
+    // Keep only slots inside the requested times, best first, minus conflicts.
+    const ranked = rankSlots(
+      candidates.map((c) => ({ ...c, time: c.slot.time })),
+      params.preferredTimes,
+      params.timeRadius,
+    ).filter((c) => conflictsWith(c.target.resyVenueId, c.date, c.slot.time) === null);
+    counts.slotsAcceptable += ranked.length;
+
+    if (ranked.length > 0) {
+      const top = ranked.slice(0, MAX_DETAILS_PER_ROUND);
+      log(`poll ${attempts}: ${ranked.length} acceptable slot(s), best ${top[0].target.name} ${top[0].date} ${top[0].slot.time}`);
+
+      // Request holds for the best few in parallel, then book strictly one at a time.
+      const held = await Promise.all(
+        top.map(async (c) => {
+          try {
+            return { c, details: await deps.details(params.authToken, c.slot.configToken, c.date, params.partySize) };
+          } catch (err) {
+            return { c, details: { error: err instanceof Error ? err.message : "details error" } as SlotDetailsError };
+          }
+        }),
+      );
+
+      for (const { c, details } of held) {
+        if ("error" in details) {
+          counts.detailsFailed++;
+          failedTokens.add(c.slot.configToken);
+          continue;
+        }
+
+        const result = await deps.book(params.authToken, details.bookToken, params.paymentMethodId);
+        if (result.success) {
+          return finish({
+            booked: true,
+            booking: {
+              restaurantId: c.target.id,
+              restaurantName: c.target.name,
+              date: c.date,
+              time: c.slot.time,
+              reservationId: result.reservationId,
+            },
+            summary: `Booked ${c.target.name} on ${c.date} at ${c.slot.time} (poll ${attempts}).`,
+          });
+        }
+
+        failedTokens.add(c.slot.configToken);
+
+        if (result.uncertain) {
+          // Did it actually go through? Ask Resy before touching another slot.
+          lookup = await deps.reservations(params.authToken, true);
+          if (!lookup.known) {
+            return finish({
+              uncertain: true,
+              summary: `Stopped — a booking request for ${c.target.name} ${c.date} ${c.slot.time} got no clear answer and your reservations could not be read. Check Resy now.`,
+            });
+          }
+          const landed = lookup.reservations.find((r) => r.venueId === c.target.resyVenueId && r.date === c.date);
+          if (landed) {
+            return finish({
+              booked: true,
+              booking: {
+                restaurantId: c.target.id,
+                restaurantName: c.target.name,
+                date: c.date,
+                time: landed.time || c.slot.time,
+                reservationId: landed.reservationId || undefined,
+              },
+              summary: `Booked ${c.target.name} on ${c.date} at ${landed.time || c.slot.time} (confirmed from your reservations after an unclear response).`,
+            });
+          }
+          counts.bookFailed++;
+          continue; // confirmed not booked: safe to try the next held slot
+        }
+
+        counts.bookFailed++;
+      }
+    }
+
+    if (deps.now() < params.deadlineMs) {
+      // Back off harder when Resy is refusing us; hammering a block makes it worse.
+      const allRefused = results.every((r) => !r.result.ok && (r.result.reason === "blocked" || r.result.reason === "rate_limited"));
+      await deps.sleep(allRefused ? 1500 : POLL_PAUSE_MS);
+    }
+  }
+
+  const elapsedMs = deps.now() - startedAt;
+  return finish({ summary: describeNoBooking(counts, attempts, elapsedMs) });
+}

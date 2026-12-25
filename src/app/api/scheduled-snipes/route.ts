@@ -1,223 +1,198 @@
 import { NextResponse } from "next/server";
-import { Client } from "@upstash/qstash";
+import { randomUUID } from "node:crypto";
+import { requireSession, sealSecret } from "@/lib/auth";
+import { AppUrlError, getPublicAppUrl } from "@/lib/appUrl";
+import { nextDropInstant } from "@/lib/nyTime";
+import { isValidNtfyTopic } from "@/lib/notifications";
+import { getQStashClient } from "@/lib/qstash";
+import { isRedisConfigured } from "@/lib/redis";
+import { validateResyToken } from "@/lib/resyBooking";
 import {
-  listScheduledSnipes,
-  addScheduledSnipe,
-  removeScheduledSnipe,
-  cleanupOldSnipes,
-  type ScheduledSnipe,
-} from "@/lib/scheduledSnipes";
-
-function getQStash(): Client | null {
-  const token = process.env.QSTASH_TOKEN;
-  if (!token) return null;
-  // Explicit US/global endpoint — avoids eu-central-1 routing error when
-  // token was created in the global region
-  return new Client({ token, baseUrl: "https://qstash.upstash.io" });
-}
+  cleanupSnipes,
+  getSnipe,
+  listSnipes,
+  removeSnipe,
+  saveSnipe,
+  SNIPE_LEAD_SECONDS,
+  toPublicSnipe,
+  type StoredSnipe,
+} from "@/lib/snipeStore";
+import { snipeTargetsFor, validateSnipeRequest } from "@/lib/snipeValidation";
 
 /**
- * Compute the next occurrence of a drop time (ET) as a Unix timestamp.
- * If the drop time has already passed today, schedule for tomorrow.
+ * GET /api/scheduled-snipes — the signed-in user's snipes (never credentials).
  */
-function nextDropTimestamp(dropTime: string): number {
-  const [h, m] = dropTime.split(":").map(Number);
-  const now = new Date();
-  // Get current time in ET
-  const etNow = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+export async function GET(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
 
-  // Build target date in ET
-  const target = new Date(etNow);
-  target.setHours(h, m, 0, 0);
-
-  // If drop time already passed today, schedule for tomorrow
-  if (target.getTime() <= etNow.getTime()) {
-    target.setDate(target.getDate() + 1);
-  }
-
-  // Convert ET target back to UTC
-  // Get the offset between ET and UTC
-  const etOffset = etNow.getTime() - now.getTime();
-  const utcTarget = new Date(target.getTime() - etOffset);
-
-  return Math.floor(utcTarget.getTime() / 1000);
-}
-
-/**
- * GET /api/scheduled-snipes — list all scheduled snipes
- */
-export async function GET() {
-  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
+  if (!isRedisConfigured()) {
     return NextResponse.json({
       snipes: [],
-      warning: "Redis not configured — add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN env vars",
+      schedulingAvailable: false,
+      warning: "Scheduling is unavailable: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are not set.",
     });
   }
+  let schedulingProblem: string | null = null;
+  if (!getQStashClient()) schedulingProblem = "Scheduling is unavailable: QSTASH_TOKEN is not set.";
+  else {
+    try {
+      getPublicAppUrl();
+    } catch (err) {
+      schedulingProblem = err instanceof Error ? err.message : "This server does not know its public URL.";
+    }
+  }
+
   try {
-    const snipes = await listScheduledSnipes();
-    // Strip auth tokens from response
-    const safe = snipes.map(({ authToken: _a, ...rest }) => rest);
-    return NextResponse.json({ snipes: safe });
+    await cleanupSnipes().catch(() => 0);
+    const snipes = (await listSnipes(session.userKey)).map(toPublicSnipe);
+    return NextResponse.json({
+      snipes,
+      schedulingAvailable: schedulingProblem === null,
+      ...(schedulingProblem ? { warning: schedulingProblem } : {}),
+    });
   } catch (err) {
-    // Redis configured but unreachable
-    console.error("[Scheduler] GET failed (Redis connection error):", err instanceof Error ? err.message : err);
-    return NextResponse.json({ snipes: [], warning: "Could not reach Redis — check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN" });
+    console.error("[Scheduler] GET failed:", err instanceof Error ? err.message : err);
+    return NextResponse.json({
+      snipes: [],
+      schedulingAvailable: false,
+      warning: "Could not reach Redis — check UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN.",
+    });
   }
 }
 
 /**
- * POST /api/scheduled-snipes — create a new scheduled snipe
+ * POST /api/scheduled-snipes — schedule a snipe for the next drop.
  *
- * Body: {
- *   restaurantIds, restaurantNames, dates, preferredTimes,
- *   timeRadius, snipeWindowSeconds, partySize, dropTime, authToken
- * }
+ * Body: { restaurantIds, dates, preferredTimes, timeRadius?, snipeWindowSeconds?,
+ *         partySize?, dropTime: "HH:MM" (New York), authToken, ntfyTopic? }
+ *
+ * Refuses (and stores nothing) unless the callback can actually be delivered.
  */
 export async function POST(request: Request) {
-  try {
-    const body = await request.json();
-    const {
-      restaurantIds,
-      restaurantNames,
-      dates,
-      preferredTimes,
-      timeRadius = 30,
-      snipeWindowSeconds = 60,
-      partySize = 2,
-      dropTime,
-      authToken,
-      notificationConfig,
-    } = body;
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
 
-    if (!restaurantIds?.length || !dates?.length || !preferredTimes?.length || !dropTime || !authToken) {
-      return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
-    }
+  const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+  const validated = validateSnipeRequest(body);
+  if (!validated.ok) return NextResponse.json({ error: validated.error }, { status: 400 });
+  const req = validated.value;
 
-    const snipeId = `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    // NEXT_PUBLIC_APP_URL must be set to the stable production URL (e.g. https://hopeyeats.vercel.app)
-    // VERCEL_URL is deployment-specific and may 404 by the time QStash fires hours later
-    const appUrl = process.env.NEXT_PUBLIC_APP_URL
-      ?? (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : null)
-      ?? (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : null)
-      ?? "http://localhost:3000";
+  const authToken = typeof body?.authToken === "string" ? body.authToken : "";
+  if (!authToken) return NextResponse.json({ error: "Connect your Resy account first" }, { status: 400 });
 
-    // Schedule via QStash
-    const qstash = getQStash();
-    let qstashMessageId: string | undefined;
-
-    if (qstash) {
-      const notBefore = nextDropTimestamp(dropTime);
-      const snipePayload = {
-        snipeId,
-        restaurantIds,
-        dates,
-        preferredTimes,
-        timeRadius,
-        snipeWindowSeconds,
-        partySize,
-        authToken,
-        ...(notificationConfig ? { notificationConfig } : {}),
-      };
-
-      const result = await qstash.publishJSON({
-        url: `${appUrl}/api/cron/snipe-scheduler`,
-        body: snipePayload,
-        notBefore,
-        retries: 2,
-      });
-
-      qstashMessageId = result.messageId;
-      console.log(`[Scheduler] QStash scheduled snipe ${snipeId} for ${dropTime} ET (msg: ${qstashMessageId})`);
-
-      // Pre-warm the Vercel instance 90s before the snipe fires.
-      // Reduces cold-start penalty and ensures fresh Imperva cookies are ready.
-      try {
-        const prewarmNotBefore = Math.max(notBefore - 90, Math.floor(Date.now() / 1000) + 2);
-        const prewarm = await qstash.publishJSON({
-          url: `${appUrl}/api/cron/snipe-prewarm`,
-          body: { snipeId },
-          notBefore: prewarmNotBefore,
-          retries: 0,
-        });
-        console.log(`[Scheduler] Pre-warm scheduled 90s before drop (msg: ${prewarm.messageId})`);
-      } catch (err) {
-        // Non-fatal — snipe still fires, just without pre-warm
-        console.warn(`[Scheduler] Pre-warm scheduling failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
-      }
-    } else {
-      console.warn("[Scheduler] QStash not configured — snipe saved but won't auto-fire");
-    }
-
-    const snipe: ScheduledSnipe = {
-      id: snipeId,
-      restaurantIds,
-      restaurantNames: restaurantNames ?? [],
-      dates,
-      preferredTimes,
-      timeRadius,
-      snipeWindowSeconds,
-      partySize,
-      dropTime,
-      authToken,
-      status: "waiting",
-      createdAt: new Date().toISOString(),
-      qstashMessageId,
-      ...(notificationConfig ? { notificationConfig } : {}),
-    };
-
-    await addScheduledSnipe(snipe);
-
-    // Cleanup old snipes while we're at it
-    await cleanupOldSnipes();
-
-    return NextResponse.json({
-      id: snipeId,
-      dropTime,
-      qstashScheduled: !!qstashMessageId,
-      message: qstashMessageId
-        ? `Snipe scheduled for ${dropTime} ET. It will run automatically.`
-        : "Snipe saved but QStash not configured — add QSTASH_TOKEN env var for auto-fire.",
-    });
-  } catch (err) {
-    console.error("[Scheduler] Error:", err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to schedule snipe" },
-      { status: 500 },
-    );
+  if (!isRedisConfigured()) {
+    return NextResponse.json({ error: "Scheduling is unavailable: UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are not set." }, { status: 503 });
   }
+  const qstash = getQStashClient();
+  if (!qstash) {
+    return NextResponse.json({ error: "Scheduling is unavailable: QSTASH_TOKEN is not set." }, { status: 503 });
+  }
+  let appUrl: string;
+  try {
+    appUrl = getPublicAppUrl();
+  } catch (err) {
+    const message = err instanceof AppUrlError ? err.message : "This server does not know its public URL.";
+    console.error("[Scheduler]", message);
+    return NextResponse.json({ error: message }, { status: 503 });
+  }
+
+  // Fail now, not at the drop, if the Resy session is dead or has no card.
+  const resy = await validateResyToken(authToken);
+  if ("error" in resy) {
+    return NextResponse.json({ error: `Resy rejected your saved login (${resy.error}). Reconnect Resy in Settings.` }, { status: 400 });
+  }
+  if (resy.paymentMethodId == null) {
+    return NextResponse.json({ error: "Your Resy account has no payment method on file — add one on resy.com first." }, { status: 400 });
+  }
+
+  const ntfyTopic = body?.ntfyTopic;
+  const dropAt = nextDropInstant(req.dropTime);
+  const targets = snipeTargetsFor(req.restaurantIds);
+  const id = `sn_${randomUUID()}`;
+
+  const snipe: StoredSnipe = {
+    id,
+    owner: session.userKey,
+    restaurantIds: req.restaurantIds,
+    restaurantNames: req.restaurantIds.map((rid) => targets.find((t) => t.id === rid)?.name ?? rid),
+    dates: req.dates,
+    preferredTimes: req.preferredTimes,
+    timeRadius: req.timeRadius,
+    snipeWindowSeconds: req.snipeWindowSeconds,
+    partySize: req.partySize,
+    dropTime: req.dropTime,
+    dropAt: dropAt.toISOString(),
+    sealedAuthToken: sealSecret(authToken),
+    status: "waiting",
+    createdAt: new Date().toISOString(),
+    ...(isValidNtfyTopic(ntfyTopic) ? { ntfy: { topic: ntfyTopic } } : {}),
+  };
+
+  try {
+    await saveSnipe(snipe);
+  } catch (err) {
+    console.error("[Scheduler] save failed:", err instanceof Error ? err.message : err);
+    return NextResponse.json({ error: "Could not save the snipe (Redis error)." }, { status: 502 });
+  }
+
+  try {
+    const notBefore = Math.max(
+      Math.floor(dropAt.getTime() / 1000) - SNIPE_LEAD_SECONDS,
+      Math.floor(Date.now() / 1000) + 1,
+    );
+    const result = await qstash.publishJSON({
+      url: `${appUrl}/api/cron/snipe-scheduler`,
+      // The payload is only an id: no credentials ever travel through QStash.
+      body: { snipeId: id },
+      notBefore,
+      // A booking job must never be redelivered automatically.
+      retries: 0,
+      deduplicationId: id,
+    });
+    snipe.qstashMessageId = result.messageId;
+    await saveSnipe(snipe);
+  } catch (err) {
+    await removeSnipe(id).catch(() => {});
+    console.error("[Scheduler] QStash publish failed:", err instanceof Error ? err.message : err);
+    return NextResponse.json({ error: "Could not schedule with QStash — nothing was saved. Check QSTASH_TOKEN / QSTASH_URL." }, { status: 502 });
+  }
+
+  console.log(`[Scheduler] snipe ${id} scheduled for ${snipe.dropAt} (${req.dropTime} NY)`);
+  return NextResponse.json({ snipe: toPublicSnipe(snipe) });
 }
 
 /**
- * DELETE /api/scheduled-snipes?id=xxx — remove a scheduled snipe
+ * DELETE /api/scheduled-snipes?id=xxx — cancel one of the user's snipes.
  */
 export async function DELETE(request: Request) {
-  try {
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get("id");
-    if (!id) {
-      return NextResponse.json({ error: "id required" }, { status: 400 });
-    }
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
 
-    // Cancel QStash message if possible
-    const snipes = await listScheduledSnipes();
-    const snipe = snipes.find((s) => s.id === id);
-    if (snipe?.qstashMessageId) {
-      const qstash = getQStash();
-      if (qstash) {
-        try {
-          await qstash.messages.delete(snipe.qstashMessageId);
-        } catch {
-          // Message may have already been delivered
-        }
+  const id = new URL(request.url).searchParams.get("id");
+  if (!id) return NextResponse.json({ error: "id required" }, { status: 400 });
+
+  try {
+    const snipe = await getSnipe(id);
+    if (!snipe || snipe.owner !== session.userKey) {
+      return NextResponse.json({ error: "Snipe not found" }, { status: 404 });
+    }
+    if (snipe.status === "running") {
+      return NextResponse.json({ error: "This snipe is running right now and cannot be cancelled." }, { status: 409 });
+    }
+    // Remove the record first: the runner refuses to start without it, so the
+    // snipe is cancelled even if the QStash delete below fails.
+    await removeSnipe(id);
+    if (snipe.qstashMessageId && snipe.status === "waiting") {
+      try {
+        await getQStashClient()?.messages.delete(snipe.qstashMessageId);
+      } catch {
+        /* already delivered or gone */
       }
     }
-
-    await removeScheduledSnipe(id);
     return NextResponse.json({ removed: id });
   } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to remove snipe" },
-      { status: 500 },
-    );
+    console.error("[Scheduler] DELETE failed:", err instanceof Error ? err.message : err);
+    return NextResponse.json({ error: "Failed to remove snipe" }, { status: 500 });
   }
 }

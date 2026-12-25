@@ -3,35 +3,50 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { restaurants } from "@/data/restaurants";
 import type { AvailabilitySlot } from "@/lib/resyApi";
-import type { MonitorPollResult } from "@/lib/resyMonitor";
-import type { SerializableSlotDiff } from "@/lib/resyMonitor";
+import type { MonitorPollResult, SerializableSlotDiff } from "@/lib/resyMonitor";
 import type { NotificationConfig } from "@/lib/notifications";
-import SettingsDrawer, {
+import type { ExternalSlot, ExternalStatus } from "@/lib/externalMonitor";
+import { openTableRestaurantUrl, sevenRoomsBookingUrl } from "@/lib/externalMonitor";
+import {
+  DEFAULT_BRUNCH_TIME_WINDOWS,
   loadSettings,
   saveSettings,
-  getProfiles,
-  getActiveProfile,
   setActiveProfile,
   addProfile,
-  deleteProfile,
-  DEFAULT_BRUNCH_TIME_WINDOWS,
+  getProfiles,
   type AppSettings,
-} from "@/components/SettingsDrawer";
-import RestaurantMonitorCard from "@/components/RestaurantMonitorCard";
-import LoginPage from "@/components/LoginPage";
-import AppNav from "@/components/AppNav";
+} from "@/lib/settings";
+import { slotMatchesFilters, type TimeFilters } from "@/lib/slotFilters";
+import { apiFetch, getClientId, showBrowserNotification } from "@/lib/clientApi";
+import { useResyAuth } from "@/lib/useResyAuth";
+import AuthGate, { useSession } from "@/components/AuthGate";
+import AppShell from "@/components/AppShell";
+import SettingsDrawer from "@/components/SettingsDrawer";
+import RestaurantMonitorCard, { type CardCheckState } from "@/components/RestaurantMonitorCard";
 import DebugPanel from "@/components/DebugPanel";
 import { ToastProvider, useToast } from "@/components/Toast";
 import type { LogEntry, LogLevel } from "@/lib/logger";
 import { makeTs } from "@/lib/logger";
 
-const resyRestaurants = restaurants.filter(
+/** Everything shown on the Live tab. */
+const liveRestaurants = restaurants.filter(
   (r) =>
     (r.resyUrl !== null && (r.reservationMethod === "resy" || r.reservationMethod === "both")) ||
     r.reservationMethod === "opentable" ||
     r.reservationMethod === "sevenrooms" ||
     r.reservationMethod === "doordash",
 );
+const byId = new Map(liveRestaurants.map((r) => [r.id, r]));
+const isResy = (id: string) => {
+  const m = byId.get(id)?.reservationMethod;
+  return m === "resy" || m === "both";
+};
+
+/** Monitor-only restaurants are checked in rotating groups of this size. */
+const ROTATION_GROUP_SIZE = 15;
+/** OpenTable / SevenRooms are checked every Nth cycle (~5 minutes). */
+const EXTERNAL_EVERY_N_CYCLES = 5;
+const BASE_INTERVAL_MS = 60_000;
 
 interface BookingLog {
   id: string;
@@ -44,98 +59,82 @@ interface BookingLog {
   timestamp: string;
 }
 
-interface ActivityItem {
-  id: string;
-  restaurant: string;
-  slotCount: number;
-  newCount: number;
-  timestamp: number;
-}
-
 function timeAgo(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
-  const seconds = Math.floor(diff / 1000);
+  const seconds = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
   if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ago`;
   return `${Math.floor(minutes / 60)}h ago`;
 }
 
-const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-
-function slotMatchesFilters(slot: AvailabilitySlot, settings: AppSettings): boolean {
-  const { preferredDays, dayTimeWindows, blackoutDates } = settings;
-
-  // Check blackout dates
-  if (blackoutDates?.length > 0 && blackoutDates.some((bd) => bd.date === slot.date)) {
-    return false;
-  }
-
-  if (preferredDays.length === 0) return true;
-
-  const d = new Date(slot.date + "T12:00:00");
-  const dayName = DAY_NAMES[d.getDay()];
-  if (!preferredDays.includes(dayName)) return false;
-
-  const tw = dayTimeWindows?.[dayName];
-  if (tw) {
-    if (tw.start && slot.time < tw.start) return false;
-    if (tw.end && slot.time > tw.end) return false;
-  }
-  return true;
+function filtersFrom(settings: AppSettings, brunch: boolean): TimeFilters {
+  return {
+    preferredDays: brunch ? ["saturday", "sunday"] : settings.preferredDays,
+    dayTimeWindows: brunch ? DEFAULT_BRUNCH_TIME_WINDOWS : settings.dayTimeWindows,
+    blackoutDates: settings.blackoutDates,
+  };
 }
 
-function filterSlotsBySettings(slots: AvailabilitySlot[], settings: AppSettings): AvailabilitySlot[] {
-  return slots.filter((slot) => slotMatchesFilters(slot, settings));
+/** Read an NDJSON response body, calling onEvent for each parsed line. */
+async function readNdjson(res: Response, onEvent: (event: Record<string, unknown>) => void): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let event: Record<string, unknown>;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue; // malformed line
+      }
+      onEvent(event);
+    }
+  }
 }
 
 export default function Home() {
   return (
-    <ToastProvider>
-      <HomeInner />
-    </ToastProvider>
+    <AuthGate>
+      <ToastProvider>
+        <HomeInner />
+      </ToastProvider>
+    </AuthGate>
   );
 }
 
 function HomeInner() {
   const { addToast } = useToast();
-  // --- Multi-user profile state ---
-  const [profiles, setProfiles] = useState<string[]>([]);
-  const [activeProfileName, setActiveProfileName] = useState<string | null>(null);
+  const { user } = useSession();
+
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [resyAuth, setResyAuth] = useState<{
-    authenticated: boolean;
-    firstName?: string;
-    lastName?: string;
-    authToken?: string;
-    paymentMethodId?: number | null;
-  } | null>(null);
+  const [monitoredIds, setMonitoredIds] = useState<Set<string>>(() => new Set(liveRestaurants.map((r) => r.id)));
+  const [autoBookIds, setAutoBookIds] = useState<Set<string>>(new Set());
 
-  const [monitoredIds, setMonitoredIds] = useState<Set<string>>(
-    () => new Set(resyRestaurants.map((r) => r.id)),
-  );
-  const [latestResult, setLatestResult] = useState<MonitorPollResult | null>(null);
   const [allSlots, setAllSlots] = useState<Map<string, AvailabilitySlot[]>>(new Map());
-  const [externalSlots, setExternalSlots] = useState<Record<string, Array<{ date: string; time: string; partySize: number }>>>({});
-  const [lastCheckedMap, setLastCheckedMap] = useState<Map<string, string>>(new Map());
+  const [externalSlots, setExternalSlots] = useState<Record<string, ExternalSlot[]>>({});
+  const [checkStates, setCheckStates] = useState<Record<string, CardCheckState>>({});
   const [newSlotIds, setNewSlotIds] = useState<Set<string>>(new Set());
   const [pollCount, setPollCount] = useState(0);
   const [isPolling, setIsPolling] = useState(false);
   const [lastPollTime, setLastPollTime] = useState<string | null>(null);
+  const [lastPollStats, setLastPollStats] = useState<{ ok: number; failed: number } | null>(null);
   const [, setTick] = useState(0);
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [scanProgress, setScanProgress] = useState<{ restaurant: string; index: number; total: number } | null>(null);
-  const [activityFeed, setActivityFeed] = useState<ActivityItem[]>([]);
-  const [autoBookIds, setAutoBookIds] = useState<Set<string>>(new Set());
   const [bookingInProgress, setBookingInProgress] = useState<string | null>(null);
   const [bookingLog, setBookingLog] = useState<BookingLog[]>([]);
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "available" | "monitored">("all");
   const [cityFilter, setCityFilter] = useState<"all" | "nyc" | "miami" | "hamptons">("all");
   const [mealFilter, setMealFilter] = useState<"all" | "dinner" | "bar" | "brunch">("all");
-  const [activePartySize, setActivePartySize] = useState<2 | 3 | 4>(4);
-  const [loggedInUser, setLoggedInUser] = useState<string | null>(null);
   const [debugLog, setDebugLog] = useState<LogEntry[]>([]);
   const [showDebugLog, setShowDebugLog] = useState(false);
   const [consecutiveFails, setConsecutiveFails] = useState(0);
@@ -157,1117 +156,749 @@ function HomeInner() {
     };
   }, [addLog]);
 
-  // Refs for latest values (avoid stale closures)
+  // ── Profile: one per signed-in name ────────────────────────────────────────
+  useEffect(() => {
+    if (!getProfiles().includes(user)) addProfile(user);
+    setActiveProfile(user);
+    const s = loadSettings(user);
+    setSettings(s);
+    const known = (ids: string[]) => ids.filter((id) => byId.has(id));
+    if (s.monitoredIds.length > 0) setMonitoredIds(new Set(known(s.monitoredIds)));
+    setAutoBookIds(new Set(known(s.autoBookIds).filter(isResy)));
+  }, [user]);
+
+  const reloadSettings = useCallback(() => setSettings(loadSettings(user)), [user]);
+  const resy = useResyAuth(settings ? user : null, reloadSettings);
+
+  // Latest values for the polling loop (it must never run on a stale closure).
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const monitoredRef = useRef(monitoredIds);
+  monitoredRef.current = monitoredIds;
+  const autoBookRef = useRef(autoBookIds);
+  autoBookRef.current = autoBookIds;
   const mealFilterRef = useRef(mealFilter);
   mealFilterRef.current = mealFilter;
+  const resyRef = useRef(resy);
+  resyRef.current = resy;
 
-  // --- Initialize profiles on mount ---
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, ...patch };
+      saveSettings(next, user);
+      return next;
+    });
+  }, [user]);
+
+  const persistSelection = useCallback((monitored: Set<string>, autoBook: Set<string>) => {
+    updateSettings({ monitoredIds: Array.from(monitored), autoBookIds: Array.from(autoBook) });
+  }, [updateSettings]);
+
+  // Tick for "X ago" labels
   useEffect(() => {
-    // Restore loggedInUser from sessionStorage on mount
-    const storedUser = sessionStorage.getItem("wolfepack:user");
-    if (storedUser) setLoggedInUser(storedUser);
-
-    let profs = getProfiles();
-    let active = getActiveProfile();
-
-    // Auto-create default profile if none exist
-    if (profs.length === 0) {
-      addProfile("Default");
-      profs = ["Default"];
-    }
-    if (!active || !profs.includes(active)) {
-      active = profs[0];
-      setActiveProfile(active);
-    }
-
-    setProfiles(profs);
-    setActiveProfileName(active);
-    const s = loadSettings(active);
-    setSettings(s);
-
-    // Restore per-user monitored and autobook
-    if (s.monitoredIds.length > 0) {
-      setMonitoredIds(new Set(s.monitoredIds));
-    }
-    if (s.autoBookIds.length > 0) {
-      setAutoBookIds(new Set(s.autoBookIds));
-    }
-    if (s.partySize === 2 || s.partySize === 3 || s.partySize === 4) {
-      setActivePartySize(s.partySize as 2 | 3 | 4);
-    }
-  }, []);
-
-  // --- Persist autoBookIds and monitoredIds to settings ---
-  const persistUserState = useCallback((monitored: Set<string>, autoBook: Set<string>) => {
-    const currentSettings = settingsRef.current;
-    if (!currentSettings || !activeProfileName) return;
-    const next = { ...currentSettings, monitoredIds: Array.from(monitored), autoBookIds: Array.from(autoBook) };
-    setSettings(next);
-    saveSettings(next);
-  }, [activeProfileName]);
-
-  // --- Auth restore ---
-  const authRestoreAttempted = useRef(false);
-  useEffect(() => {
-    if (!settings || authRestoreAttempted.current) return;
-    authRestoreAttempted.current = true;
-
-    if (settings.resyAuthToken) {
-      fetch("/api/resy-auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ authToken: settings.resyAuthToken }),
-      })
-        .then((r) => r.json())
-        .then((data) => {
-          if (data.authenticated) {
-            setResyAuth(data);
-            addLog("success", "auth", `Token restored — ${data.firstName ?? ""} ${data.lastName ?? ""}`.trim());
-          } else {
-            setSettings((prev) => prev ? { ...prev, resyAuthToken: "" } : prev);
-            if (settings) saveSettings({ ...settings, resyAuthToken: "" });
-            setResyAuth({ authenticated: false });
-            addLog("warn", "auth", "Saved token invalid — cleared");
-          }
-        })
-        .catch(() => {
-          setResyAuth({ authenticated: false });
-          addLog("error", "auth", "Token restore failed — network error");
-        });
-    } else {
-      // No saved token — mark as unauthenticated without hitting the server
-      setResyAuth({ authenticated: false });
-    }
-  }, [settings]);
-
-  // Tick for "X ago" updates
-  useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 10000);
+    const t = setInterval(() => setTick((n) => n + 1), 10_000);
     return () => clearInterval(t);
   }, []);
 
-  const buildNotificationConfig = useCallback((): NotificationConfig => {
-    const s = settingsRef.current;
-    if (!s) return {};
-    const config: NotificationConfig = {};
-    if (s.ntfyEnabled && s.ntfyTopic) {
-      config.ntfy = { enabled: true, topic: s.ntfyTopic };
-    }
-    if (s.webhookEnabled && s.webhookUrl) {
-      config.webhook = { enabled: true, type: s.webhookType ?? "discord", url: s.webhookUrl };
-    }
-    return config;
-  }, []);
-
-  // --- Polling ---
+  // ── Polling ────────────────────────────────────────────────────────────────
   const pollInFlight = useRef(false);
   const pollCycleRef = useRef(0);
-  const resyAuthRef = useRef(resyAuth);
-  resyAuthRef.current = resyAuth;
+  const consecutiveFailsRef = useRef(0);
+  const externalSeenRef = useRef<Record<string, Set<string>>>({});
 
   const poll = useCallback(async () => {
-    if (monitoredIds.size === 0) return;
-    if (pollInFlight.current) return;
-    const currentAuth = resyAuthRef.current;
+    const currentSettings = settingsRef.current;
+    const monitored = monitoredRef.current;
+    if (!currentSettings || monitored.size === 0 || pollInFlight.current) return;
     pollInFlight.current = true;
     setIsPolling(true);
     setScanProgress(null);
-    setActivityFeed([]);
-    const currentSettings = settingsRef.current;
+
     const cycle = pollCycleRef.current++;
+    const currentResy = resyRef.current;
+    const brunch = mealFilterRef.current === "brunch";
+    const timeFilters = filtersFrom(currentSettings, brunch);
+    const partySize = currentSettings.partySize;
 
-    // Smart polling: auto-book restaurants checked every poll, others rotated
-    // Cycle 0 = baseline (all restaurants). Subsequent cycles rotate monitor-only
-    // in groups of ~10 to reduce per-poll request volume (avoids WAF blocking).
-    const tier1 = Array.from(autoBookIds); // checked every poll
-    const allMonitor = Array.from(monitoredIds).filter(id => !autoBookIds.has(id));
-    let tier2: string[];
-    if (cycle === 0) {
-      // Baseline: check everyone
-      tier2 = allMonitor;
-    } else {
-      // Rotate through monitor-only restaurants in groups of ~10
-      const GROUP_SIZE = 10;
-      const numGroups = Math.ceil(allMonitor.length / GROUP_SIZE);
-      const groupIdx = cycle % Math.max(numGroups, 1);
-      tier2 = allMonitor.slice(groupIdx * GROUP_SIZE, (groupIdx + 1) * GROUP_SIZE);
+    // Auto-book restaurants every poll; the rest in rotating groups (all of them on the first poll).
+    const tier1 = Array.from(autoBookRef.current).filter((id) => monitored.has(id) && isResy(id));
+    const others = Array.from(monitored).filter((id) => isResy(id) && !tier1.includes(id));
+    let tier2 = others;
+    if (cycle > 0 && others.length > ROTATION_GROUP_SIZE) {
+      const groups = Math.ceil(others.length / ROTATION_GROUP_SIZE);
+      const g = cycle % groups;
+      tier2 = others.slice(g * ROTATION_GROUP_SIZE, (g + 1) * ROTATION_GROUP_SIZE);
     }
-    const restaurantIds = [...tier1, ...tier2];
-    const dateLimits: Record<string, number> = {};
-    for (const id of tier1) dateLimits[id] = 3;
-    for (const id of tier2) dateLimits[id] = 3;
+    const resyIds = [...tier1, ...tier2];
+    addLog("info", "poll", `Poll #${cycle} start — ${resyIds.length} Resy restaurants`, { autoBook: tier1.length, rotating: tier2.length });
 
-    addLog("info", "poll", `Poll #${cycle} start — ${restaurantIds.length} restaurants`, { tier1: tier1.length, tier2: tier2.length });
+    const notifications: NotificationConfig = {};
+    if (currentSettings.ntfyEnabled && currentSettings.ntfyTopic) notifications.ntfy = { enabled: true, topic: currentSettings.ntfyTopic };
+    if (currentSettings.webhookEnabled && currentSettings.webhookUrl) {
+      notifications.webhook = { enabled: true, type: currentSettings.webhookType, url: currentSettings.webhookUrl };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 120_000);
 
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 120_000);
+      // ── Resy ──
+      if (resyIds.length > 0) {
+        const res = await apiFetch("/api/resy-monitor", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            clientId: getClientId(),
+            restaurantIds: resyIds,
+            partySize,
+            notifications,
+            authToken: currentResy.authToken,
+            autoBookIds: tier1.length > 0 && currentResy.isConnected ? tier1 : undefined,
+            timeFilters,
+          }),
+        });
 
-      // Build time filters — swap to brunch windows when brunch mode is active
-      const isBrunch = mealFilterRef.current === "brunch";
-      const timeFilters = currentSettings ? {
-        preferredDays: isBrunch ? ["saturday", "sunday"] : currentSettings.preferredDays,
-        dayTimeWindows: isBrunch ? DEFAULT_BRUNCH_TIME_WINDOWS : currentSettings.dayTimeWindows,
-        blackoutDates: currentSettings.blackoutDates,
-      } : undefined;
-
-      // Only send Resy restaurant IDs to the Resy monitor
-      const resyOnlyIds = restaurantIds.filter((id) => {
-        const r = resyRestaurants.find((x) => x.id === id);
-        return r?.reservationMethod === "resy" || r?.reservationMethod === "both";
-      });
-
-      const res = await fetch("/api/resy-monitor", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          restaurantIds: resyOnlyIds,
-          dateLimits,
-          partySize: currentSettings?.partySize ?? 4,
-          resolveIds: true,
-          notifications: buildNotificationConfig(),
-          authToken: currentAuth?.authToken,
-          // Inline auto-book config (Option C — booking happens server-side in same instance)
-          autoBookIds: tier1.length > 0 && currentAuth?.authenticated ? tier1 : undefined,
-          timeFilters,
-        }),
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeout);
-
-      if (!res.ok || !res.body) {
-        // Resy failed — still run external platform polling below
-      } else {
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      const streamNewIds = new Set<string>();
-      let streamIsBaseline = true;
-      const streamDiffs: SerializableSlotDiff[] = [];
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const event = JSON.parse(line);
-
+        if (!res.ok || !res.body) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          addLog("error", "poll", `Monitor request failed (HTTP ${res.status})`, { error: data.error });
+        } else {
+          const streamNew = new Set<string>();
+          await readNdjson(res, (event) => {
             if (event.type === "progress") {
-              setScanProgress({ restaurant: event.restaurant, index: event.index, total: event.total });
-            } else if (event.type === "result" || event.type === "cached") {
-              const diff: SerializableSlotDiff = event.diff;
-              streamDiffs.push(diff);
-
-              setAllSlots((prev) => {
-                const next = new Map(prev);
-                // Only update if we got actual data — don't wipe slots on empty poll (500 = no data, not "no availability")
-                const newSlots = diff.currentSlots ?? [];
-                const existing = prev.get(diff.restaurant.id) ?? [];
-                if (newSlots.length > 0 || existing.length === 0) {
-                  next.set(diff.restaurant.id, newSlots);
-                }
-                // If newSlots is empty but we had existing slots, keep them (API might have returned 500)
-                return next;
-              });
-
-              setLastCheckedMap((prev) => {
-                const next = new Map(prev);
-                next.set(diff.restaurant.id, diff.checkedAt);
-                return next;
-              });
-
-              // Only count new slots that match user's time filters
-              if (diff.newSlots.length > 0 && currentSettings) {
-                for (const slot of diff.newSlots) {
-                  if (slotMatchesFilters(slot, currentSettings)) {
-                    streamNewIds.add(slot.id);
-                  }
-                }
-                setNewSlotIds(new Set(streamNewIds));
+              setScanProgress({ restaurant: String(event.restaurant), index: Number(event.index), total: Number(event.total) });
+            } else if (event.type === "result") {
+              const diff = event.diff as SerializableSlotDiff;
+              setCheckStates((prev) => ({
+                ...prev,
+                [diff.restaurant.id]: { status: diff.status, failure: diff.failure, checkedAt: diff.checkedAt, windowEnd: diff.windowEnd ?? null },
+              }));
+              // A failed check carries the last known slots; never overwrite real data with "nothing".
+              if (diff.status !== "failed") {
+                setAllSlots((prev) => new Map(prev).set(diff.restaurant.id, diff.currentSlots ?? []));
               }
-            } else if (event.type === "activity") {
-              // Use filtered counts from current stream diffs
-              const restaurantId = resyRestaurants.find((r) => r.name === event.restaurant)?.id;
-              const streamDiff = restaurantId ? streamDiffs.find((d) => d.restaurant.id === restaurantId) : null;
-              const rawSlots = streamDiff?.currentSlots ?? [];
-              const filteredSlots = currentSettings ? filterSlotsBySettings(rawSlots, currentSettings) : rawSlots;
-              const filteredNew = streamDiff && currentSettings
-                ? streamDiff.newSlots.filter((s) => slotMatchesFilters(s, currentSettings)).length
-                : event.newCount;
-
-              if (filteredSlots.length > 0) {
-                setActivityFeed((prev) => [
-                  {
-                    id: `${event.restaurant}-${Date.now()}`,
-                    restaurant: event.restaurant,
-                    slotCount: filteredSlots.length,
-                    newCount: filteredNew,
-                    timestamp: Date.now(),
-                  },
-                  ...prev,
-                ].slice(0, 10));
+              for (const slot of diff.newSlots ?? []) {
+                if (slotMatchesFilters(slot, timeFilters)) streamNew.add(slot.id);
               }
             } else if (event.type === "booking") {
-                          // Inline auto-book result from server (Option C)
-                          const log: BookingLog = {
-                            id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                            restaurantName: event.restaurant,
-                            date: event.date,
-                            time: event.time,
-                            partySize: currentSettings?.partySize ?? 4,
-                            status: event.success ? "success" : "failed",
-                            error: event.error,
-                            timestamp: new Date().toISOString(),
-                          };
-                          setBookingLog((prev) => [log, ...prev].slice(0, 50));
-                          addLog(event.success ? "success" : "error", "book", `AutoBook ${event.success ? "booked" : "failed"} — ${event.restaurant} ${event.date} ${event.time}`, event.success ? undefined : { error: event.error });
-                          if (event.success) {
-                            addToast(`Auto-booked ${event.restaurant} — ${event.date} at ${event.time}`, "success", 8000);
-                          } else {
-                            addToast(`Auto-book failed: ${event.restaurant} — ${event.error ?? "unknown error"}`, "error", 5000);
-                          }
+              const ok = Boolean(event.success);
+              setBookingLog((prev) => [{
+                id: `auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                restaurantName: String(event.restaurant),
+                date: String(event.date),
+                time: String(event.time),
+                partySize,
+                status: ok ? ("success" as const) : ("failed" as const),
+                error: event.error ? String(event.error) : undefined,
+                timestamp: new Date().toISOString(),
+              }, ...prev].slice(0, 50));
+              addLog(ok ? "success" : "error", "book", `Auto-book ${ok ? "booked" : "failed"} — ${event.restaurant} ${event.date} ${event.time}`, ok ? undefined : { error: event.error });
+              addToast(
+                ok ? `Auto-booked ${event.restaurant} — ${event.date} at ${event.time}` : `Auto-book failed: ${event.restaurant} — ${event.error ?? "unknown error"}`,
+                ok ? "success" : "error",
+                ok ? 10_000 : 6000,
+              );
+              if (ok) {
+                showBrowserNotification("Reservation booked", `${event.restaurant} — ${event.date} at ${event.time}`, "wolfepack-booked");
+                turnOffAutoBook(String(event.restaurantId));
+              }
+            } else if (event.type === "autobook_done") {
+              // The account already holds a table there (or an outcome is unclear): stop auto-booking it.
+              turnOffAutoBook(String(event.restaurantId));
+              addLog("info", "book", `Auto-book turned off for ${event.restaurant} — ${event.uncertain ? "booking outcome unclear, check Resy" : `you already have a reservation on ${event.date}`}`);
+              if (event.uncertain) addToast(`Check Resy: a booking for ${event.restaurant} may or may not have gone through.`, "error", 15_000);
+            } else if (event.type === "autobook_unavailable") {
+              addLog("warn", "book", `Auto-book unavailable this poll — ${event.reason}`);
             } else if (event.type === "done") {
-              const result: MonitorPollResult = event.pollResult;
-              streamIsBaseline = result.isBaseline;
-              setLatestResult(result);
+              const result = event.pollResult as MonitorPollResult;
               setLastPollTime(new Date().toISOString());
               setPollCount((c) => c + 1);
+              setLastPollStats({ ok: result.checkedOk ?? 0, failed: result.checkFailed ?? 0 });
+              setNewSlotIds(result.isBaseline ? new Set() : streamNew);
 
-              const totalSlots = result.diffs.reduce((s, d) => s + (d.currentSlots?.length ?? 0), 0);
-              const totalNew = result.diffs.reduce((s, d) => s + d.newSlots.length, 0);
-              // Exclude bar-only restaurants from the avail summary (e.g. The Mulberry)
-              const withSlots = result.diffs
-                .filter((d) => (d.currentSlots?.length ?? 0) > 0)
-                .filter((d) => { const r = resyRestaurants.find(x => x.id === d.restaurant.id); return !r || !r.category || r.category.some(c => c !== "bar"); })
-                .map((d) => d.restaurant.name);
+              const allFailed = (result.checkedOk ?? 0) === 0 && (result.checkFailed ?? 0) > 0;
+              consecutiveFailsRef.current = allFailed ? consecutiveFailsRef.current + 1 : 0;
+              setConsecutiveFails(consecutiveFailsRef.current);
 
-              // Track consecutive all-fail polls for exponential backoff
-              // Parse diagnostics string for 200 status count (format: "statuses={200:N,...}")
-              const had200s = result.diagnostics?.includes("200:") ?? false;
-              if (had200s) {
-                if (consecutiveFailsRef.current !== 0) {
-                  consecutiveFailsRef.current = 0;
-                  setConsecutiveFails(0);
-                }
-              } else if (result.diffs.length > 0) {
-                consecutiveFailsRef.current++;
-                setConsecutiveFails(consecutiveFailsRef.current);
-                if (consecutiveFailsRef.current > 1) {
-                  addLog("warn", "poll", `WAF blocked — backing off`, { fails: consecutiveFailsRef.current });
-                }
+              addLog(allFailed ? "warn" : "info", "poll", `Poll #${cycle} done — ${result.checkedOk ?? 0} checked, ${result.checkFailed ?? 0} could not be checked, ${streamNew.size} new matching`, { baseline: result.isBaseline });
+              if (result.diagnostics) addLog("debug", "poll", `Diagnostics: ${result.diagnostics}`);
+              if (result.notificationsFailed?.length) addLog("warn", "poll", `Push failed: ${result.notificationsFailed.join(", ")}`);
+
+              if (!result.isBaseline && streamNew.size > 0 && currentSettings.browserNotificationsEnabled) {
+                showBrowserNotification("New Resy tables", `${streamNew.size} new slot${streamNew.size !== 1 ? "s" : ""} matching your preferences`, "wolfepack-eats");
               }
-
-              addLog("info", "poll", `Poll #${cycle} done — ${result.diffs.length} checked, ${totalSlots} slots, ${totalNew} new`, {
-                baseline: result.isBaseline,
-                avail: withSlots.length > 0 ? withSlots : undefined,
-              });
-              if (result.diagnostics) {
-                addLog("debug", "poll", `Diagnostics: ${result.diagnostics}`);
-              }
-
-              if (result.isBaseline) {
-                setNewSlotIds(new Set());
-              }
-
-              // Only notify for filtered new slots
-              if (!result.isBaseline && currentSettings) {
-                const filteredNewCount = result.diffs.reduce((sum, d) => {
-                  return sum + d.newSlots.filter((s) => slotMatchesFilters(s, currentSettings)).length;
-                }, 0);
-                if (filteredNewCount > 0 && currentSettings?.browserNotificationsEnabled !== false &&
-                    typeof Notification !== "undefined" && Notification.permission === "granted") {
-                  new Notification("New Resy Reservations!", {
-                    body: `${filteredNewCount} new slot${filteredNewCount !== 1 ? "s" : ""} matching your preferences`,
-                    tag: "wolfepack-eats",
-                  });
-                }
-              }
+            } else if (event.type === "error") {
+              addLog("error", "poll", `Monitor error: ${String(event.error)}`);
             }
-          } catch {
-            // Skip malformed lines
-          }
+          });
         }
       }
 
-      // Auto-book now happens server-side (Option C — inline in monitor route)
-      // Client just handles "booking" events from the NDJSON stream above
-      } // end else (Resy stream succeeded)
-
-      // Poll OpenTable and SevenRooms in parallel (no auth required)
-      const otIds = [...monitoredIds].filter((id) => {
-        const r = resyRestaurants.find((x) => x.id === id);
-        return r?.reservationMethod === "opentable";
-      });
-      const srIds = [...monitoredIds].filter((id) => {
-        const r = resyRestaurants.find((x) => x.id === id);
-        return r?.reservationMethod === "sevenrooms";
-      });
-
-      const fetchExternal = async (endpoint: string, ids: string[]) => {
-        if (ids.length === 0) return;
-        try {
-          const r = await fetch(endpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ restaurantIds: ids, partySize: currentSettings?.partySize ?? 2, daysAhead: 14 }),
-          });
-          if (!r.ok || !r.body) return;
-          const rdr = r.body.getReader();
-          const dec = new TextDecoder();
-          let buf = "";
-          let newExternalCount = 0;
-          while (true) {
-            const { done, value } = await rdr.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
-            const lines = buf.split("\n");
-            buf = lines.pop() ?? "";
-            for (const line of lines) {
-              if (!line.trim()) continue;
-              try {
-                const ev = JSON.parse(line);
-                if (ev.type === "result" && ev.restaurantId) {
-                  const newSlots: unknown[] = ev.slots ?? [];
-                  setExternalSlots((prev) => {
-                    const existing = prev[ev.restaurantId] ?? [];
-                    if (cycle > 0 && newSlots.length > existing.length) {
-                      newExternalCount += newSlots.length - existing.length;
-                    }
-                    return { ...prev, [ev.restaurantId]: newSlots };
-                  });
-                  setLastCheckedMap((prevMap) => {
-                    const next = new Map(prevMap);
-                    next.set(ev.restaurantId, new Date().toISOString());
-                    return next;
-                  });
-                }
-              } catch { /* skip malformed */ }
+      // ── OpenTable / SevenRooms (less often; they are read-only and rate-sensitive) ──
+      if (cycle % EXTERNAL_EVERY_N_CYCLES === 0) {
+        const idsFor = (method: string) => Array.from(monitored).filter((id) => byId.get(id)?.reservationMethod === method);
+        const fetchExternal = async (endpoint: string, ids: string[]) => {
+          if (ids.length === 0) return;
+          try {
+            const res = await apiFetch(endpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: controller.signal,
+              body: JSON.stringify({ restaurantIds: ids, partySize, daysAhead: 14, timeFilters }),
+            });
+            if (!res.ok || !res.body) {
+              addLog("error", "poll", `${endpoint} failed (HTTP ${res.status})`);
+              return;
+            }
+            let fresh = 0;
+            await readNdjson(res, (event) => {
+              if (event.type !== "result" || typeof event.restaurantId !== "string") return;
+              const id = event.restaurantId;
+              const status = event.status as ExternalStatus;
+              const slots = (event.slots as ExternalSlot[] | undefined) ?? [];
+              setCheckStates((prev) => ({
+                ...prev,
+                [id]: { status, message: event.message ? String(event.message) : undefined, checkedAt: String(event.checkedAt ?? new Date().toISOString()) },
+              }));
+              if (status === "ok" || status === "partial") {
+                const matching = slots.filter((s) => slotMatchesFilters(s, timeFilters));
+                const keys = new Set(matching.map((s) => `${s.date}|${s.time}`));
+                const before = externalSeenRef.current[id];
+                if (before) for (const k of keys) if (!before.has(k)) fresh++;
+                externalSeenRef.current[id] = keys;
+                setExternalSlots((prev) => ({ ...prev, [id]: slots }));
+              }
+            });
+            if (fresh > 0) {
+              addLog("info", "poll", `${fresh} new table(s) on ${endpoint.includes("opentable") ? "OpenTable" : "SevenRooms"}`);
+              if (currentSettings.browserNotificationsEnabled) {
+                showBrowserNotification("New tables available", `${fresh} new slot${fresh !== 1 ? "s" : ""} on ${endpoint.includes("opentable") ? "OpenTable" : "SevenRooms"}`, "wolfepack-external");
+              }
+            }
+          } catch (err) {
+            if (!(err instanceof DOMException && err.name === "AbortError")) {
+              addLog("error", "poll", `${endpoint} error`, { error: err instanceof Error ? err.message : String(err) });
             }
           }
-          if (newExternalCount > 0 && currentSettings?.browserNotificationsEnabled !== false &&
-              typeof Notification !== "undefined" && Notification.permission === "granted") {
-            new Notification("New Reservations Available!", {
-              body: `${newExternalCount} new slot${newExternalCount !== 1 ? "s" : ""} found`,
-              tag: "wolfepack-external",
-            });
-          }
-        } catch { /* non-critical */ }
-      };
-
-      await Promise.all([
-        fetchExternal("/api/opentable-monitor", otIds),
-        fetchExternal("/api/sevenrooms-monitor", srIds),
-      ]);
+        };
+        await Promise.all([
+          fetchExternal("/api/opentable-monitor", idsFor("opentable")),
+          fetchExternal("/api/sevenrooms-monitor", idsFor("sevenrooms")),
+        ]);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         addLog("warn", "poll", "Poll timed out — will retry next cycle");
       } else {
         addLog("error", "poll", "Poll error", { error: err instanceof Error ? err.message : String(err) });
-        console.error("[WolfePack] Poll error:", err);
       }
     } finally {
+      clearTimeout(timeout);
       setIsPolling(false);
       setScanProgress(null);
       pollInFlight.current = false;
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monitoredIds, settings, resyAuth, buildNotificationConfig]);
+    // turnOffAutoBook is stable (defined below with refs only)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addLog, addToast]);
 
-  // Start polling as soon as settings are loaded — monitor mode works without auth;
-  // auto-booking is gated inside poll() by checking currentAuth.authenticated
-  const resyAuthenticated = resyAuth?.authenticated === true;
-  const consecutiveFailsRef = useRef(0);
+  const turnOffAutoBook = useCallback((id: string) => {
+    setAutoBookIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      persistSelection(monitoredRef.current, next);
+      return next;
+    });
+  }, [persistSelection]);
+
+  // The loop always calls the latest poll().
+  const pollRef = useRef(poll);
+  pollRef.current = poll;
+  const settingsLoaded = settings !== null;
   useEffect(() => {
-    if (!settings) return;
-    if (typeof Notification !== "undefined" && Notification.permission === "default") {
-      Notification.requestPermission();
-    }
-    poll();
-    // Dynamic interval with exponential backoff after consecutive all-500 polls
-    const scheduleNext = () => {
+    if (!settingsLoaded) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let stopped = false;
+    const loop = async () => {
+      await pollRef.current();
+      if (stopped) return;
       const fails = consecutiveFailsRef.current;
-      const baseInterval = 60_000 * (1.0 + Math.random() * 0.3); // 60-78s
-      const backoffMultiplier = fails > 0 ? Math.min(Math.pow(2, fails), 8) : 1; // 2x, 4x, 8x max
-      const interval = baseInterval * backoffMultiplier;
-      if (fails > 0) {
-        console.log(`[WolfePack] Backing off: ${Math.round(interval / 1000)}s (${fails} consecutive failures)`);
-      }
-      intervalRef.current = setTimeout(() => {
-        poll();
-        scheduleNext();
-      }, interval);
+      // 60–78s normally; doubled per consecutive fully-failed poll, up to 8x.
+      const interval = BASE_INTERVAL_MS * (1 + Math.random() * 0.3) * Math.min(2 ** fails, 8);
+      timer = setTimeout(loop, interval);
     };
-    scheduleNext();
-    return () => { if (intervalRef.current) clearTimeout(intervalRef.current); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings !== null, resyAuthenticated]); // re-run when auth changes so auto-book activates without page reload
+    loop();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [settingsLoaded]);
 
-  // --- Handlers ---
+  // ── Handlers ───────────────────────────────────────────────────────────────
 
   const handleBook = async (slot: AvailabilitySlot, skipConflictCheck = false) => {
+    if (!resy.authToken) {
+      window.open(slot.resyUrl, "_blank", "noopener");
+      return;
+    }
+    const partySize = settings?.partySize ?? 2;
+    if (!skipConflictCheck) {
+      const ok = window.confirm(`Book ${slot.venueName} on ${slot.date} at ${slot.time} for ${partySize}?\n\nThis books on your Resy account right now. Cancellation fees may apply.`);
+      if (!ok) return;
+    }
     setBookingInProgress(slot.id);
     try {
-      // OpenTable: open booking page in new tab
-      if (slot.platform === "opentable") {
-        const { buildOpenTableBookingUrl } = await import("@/lib/openTableBooking");
-        const url = buildOpenTableBookingUrl(
-          slot.openTableSlug ?? slot.restaurantId ?? "",
-          slot.date,
-          slot.time,
-          settings?.partySize ?? 4,
-          slot.openTableRid,
-        );
-        window.open(url, "_blank");
-        setBookingInProgress(null);
-        addToast(`Opening OpenTable for ${slot.venueName}…`, "info", 4000);
-        return;
-      }
-
-      // SevenRooms: open pre-filled booking widget (their API requires a session token
-      // fetched client-side, so we deep-link to their reservation widget instead)
-      if (slot.platform === "sevenrooms") {
-        const venueId = slot.sevenRoomsVenueId ?? slot.restaurantId;
-        const url = `https://www.sevenrooms.com/explore/${venueId}/reservations/create/search` +
-          `?party_size=${settings?.partySize ?? 4}&date=${slot.date}&time=${slot.time}:00`;
-        window.open(url, "_blank");
-        setBookingInProgress(null);
-        addToast(`Opening SevenRooms for ${slot.venueName}…`, "info", 4000);
-        return;
-      }
-
-      // DoorDash: open DoorDash Reservations
-      if (slot.platform === "doordash") {
-        window.open("https://www.doordash.com/consumer/reservations/", "_blank");
-        setBookingInProgress(null);
-        addToast(`Opening DoorDash Reservations for ${slot.venueName}…`, "info", 4000);
-        return;
-      }
-
-      const res = await fetch("/api/resy-book", {
+      const res = await apiFetch("/api/resy-book", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           configToken: slot.configToken,
           date: slot.date,
-          partySize: settings?.partySize ?? 4,
+          partySize,
           restaurantName: slot.venueName,
           time: slot.time,
-          authToken: resyAuth?.authToken,
+          authToken: resy.authToken,
           skipConflictCheck,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean; error?: string; conflict?: boolean; existingVenue?: string; existingDate?: string;
+      };
 
-      // Meal-period conflict — ask user to confirm override
       if (res.status === 409 && data.conflict) {
         setBookingInProgress(null);
-        const dayLabel = new Date(data.existingDate + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
         const confirmed = window.confirm(
-          `You already have a reservation at ${data.existingVenue} on ${dayLabel}.\n\nBook ${slot.venueName} instead?`
+          `You already have a reservation at ${data.existingVenue || "another restaurant"} on ${data.existingDate}.\n\nBook ${slot.venueName} as well?`,
         );
-        if (confirmed) {
-          handleBook(slot, true);
-        }
+        if (confirmed) await handleBook(slot, true);
         return;
       }
 
-      const log: BookingLog = {
-        id: slot.id, restaurantName: slot.venueName, date: slot.date, time: slot.time,
-        partySize: settings?.partySize ?? 4, status: data.success ? "success" : "failed",
+      setBookingLog((prev) => [{
+        id: `${slot.id}-${Date.now()}`, restaurantName: slot.venueName, date: slot.date, time: slot.time,
+        partySize, status: data.success ? ("success" as const) : ("failed" as const),
         error: data.error, timestamp: new Date().toISOString(),
-      };
-      setBookingLog((prev) => [log, ...prev].slice(0, 50));
+      }, ...prev].slice(0, 50));
       if (data.success) {
-        addToast(`Booked ${slot.venueName} — ${slot.date} at ${slot.time}`, "success", 8000);
+        addLog("success", "book", `Booked ${slot.venueName} ${slot.date} ${slot.time}`);
+        addToast(`Booked ${slot.venueName} — ${slot.date} at ${slot.time}`, "success", 10_000);
       } else {
-        addToast(`Booking failed: ${data.error ?? "Unknown error"}`, "error", 6000);
+        addLog("error", "book", `Booking failed — ${slot.venueName}`, { error: data.error });
+        addToast(`Booking failed: ${data.error ?? "Unknown error"}`, "error", 8000);
       }
     } catch {
-      addToast(`Booking error for ${slot.venueName}`, "error");
+      addToast(`Could not reach the server while booking ${slot.venueName}. Check Resy before retrying.`, "error", 10_000);
     } finally {
       setBookingInProgress(null);
     }
   };
 
   const toggleMonitor = (id: string) => {
-    setMonitoredIds((prev) => {
-      const next = new Set(prev);
-      let nextAuto = autoBookIds;
-      if (next.has(id)) {
-        next.delete(id);
-        nextAuto = new Set(autoBookIds);
-        nextAuto.delete(id);
-        setAutoBookIds(nextAuto);
-      } else {
-        next.add(id);
-      }
-      persistUserState(next, nextAuto);
-      return next;
-    });
+    const nextMonitored = new Set(monitoredIds);
+    const nextAuto = new Set(autoBookIds);
+    if (nextMonitored.has(id)) {
+      nextMonitored.delete(id);
+      nextAuto.delete(id);
+    } else {
+      nextMonitored.add(id);
+    }
+    setMonitoredIds(nextMonitored);
+    setAutoBookIds(nextAuto);
+    persistSelection(nextMonitored, nextAuto);
   };
 
   const toggleAutoBook = (id: string) => {
-    setAutoBookIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      persistUserState(monitoredIds, next);
-      return next;
-    });
-  };
-
-  const handleResyLogin = async (email: string, password: string): Promise<true | string> => {
-    try {
-      const res = await fetch("/api/resy-auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-      });
-      const data = await res.json();
-      if (data.authenticated) {
-        setResyAuth(data);
-        addLog("success", "auth", `Email login — ${data.firstName ?? ""} ${data.lastName ?? ""}`.trim());
-        return true;
+    const next = new Set(autoBookIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      const r = byId.get(id);
+      const days = settings?.preferredDays ?? [];
+      if (days.length === 0) {
+        addToast("Pick your preferred days and time windows in Settings before turning on auto-book.", "error", 8000);
+        return;
       }
-      addLog("error", "auth", `Email login failed — ${data.error ?? "unknown"}`);
-      return data.error || "Login failed";
-    } catch (err) {
-      addLog("error", "auth", "Email login error", { error: err instanceof Error ? err.message : String(err) });
-      return err instanceof Error ? err.message : "Network error";
+      const ok = window.confirm(
+        `Turn on auto-book for ${r?.name ?? "this restaurant"}?\n\n` +
+          `The first table for ${settings?.partySize ?? 2} inside your time windows (${days.map((d) => d.slice(0, 3)).join(", ")}) will be booked on your Resy account automatically — including a table that is open right now. ` +
+          `It books one reservation, then turns itself off. It only works while this page is open.`,
+      );
+      if (!ok) return;
+      next.add(id);
     }
+    setAutoBookIds(next);
+    persistSelection(monitoredIds, next);
   };
 
-  const handleResyTokenAuth = async (token: string): Promise<true | string> => {
-    try {
-      const res = await fetch("/api/resy-auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ authToken: token }),
+  // ── Derived values ─────────────────────────────────────────────────────────
+
+  const debugErrorCount = useMemo(() => debugLog.filter((e) => e.level === "error").length, [debugLog]);
+  const monitoredNames = useMemo(() => liveRestaurants.filter((r) => monitoredIds.has(r.id)).map((r) => r.name), [monitoredIds]);
+  const autoBookNames = useMemo(() => liveRestaurants.filter((r) => autoBookIds.has(r.id)).map((r) => r.name), [autoBookIds]);
+
+  const activeFilters = useMemo(() => (settings ? filtersFrom(settings, mealFilter === "brunch") : null), [settings, mealFilter]);
+
+  const filteredResySlots = useMemo(() => {
+    const out = new Map<string, AvailabilitySlot[]>();
+    for (const [id, slots] of allSlots) out.set(id, activeFilters ? slots.filter((s) => slotMatchesFilters(s, activeFilters)) : slots);
+    return out;
+  }, [allSlots, activeFilters]);
+
+  const filteredExternalSlots = useMemo(() => {
+    const out: Record<string, ExternalSlot[]> = {};
+    for (const [id, slots] of Object.entries(externalSlots)) out[id] = activeFilters ? slots.filter((s) => slotMatchesFilters(s, activeFilters)) : slots;
+    return out;
+  }, [externalSlots, activeFilters]);
+
+  const slotCount = useCallback(
+    (id: string) => (isResy(id) ? filteredResySlots.get(id)?.length ?? 0 : filteredExternalSlots[id]?.length ?? 0),
+    [filteredResySlots, filteredExternalSlots],
+  );
+
+  const sorted = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return liveRestaurants
+      .filter((r) => {
+        if (filterMode === "available" && slotCount(r.id) === 0) return false;
+        if (filterMode === "monitored" && !monitoredIds.has(r.id)) return false;
+        if (cityFilter !== "all" && r.city !== cityFilter) return false;
+        if (mealFilter !== "all" && !r.category?.includes(mealFilter)) return false;
+        if (!q) return true;
+        return r.name.toLowerCase().includes(q) || r.neighborhood.toLowerCase().includes(q) || r.cuisine.toLowerCase().includes(q);
+      })
+      .sort((a, b) => {
+        const diff = Number(slotCount(b.id) > 0) - Number(slotCount(a.id) > 0);
+        return diff !== 0 ? diff : a.name.localeCompare(b.name);
       });
-      const data = await res.json();
-      if (data.authenticated) {
-        setResyAuth(data);
-        addLog("success", "auth", `Token auth — ${data.firstName ?? ""} ${data.lastName ?? ""}`.trim());
-        return true;
-      }
-      addLog("error", "auth", `Token auth failed — ${data.error ?? "unknown"}`);
-      return data.error || "Token validation failed";
-    } catch (err) {
-      addLog("error", "auth", "Token auth error", { error: err instanceof Error ? err.message : String(err) });
-      return err instanceof Error ? err.message : "Network error";
-    }
-  };
+  }, [search, filterMode, cityFilter, mealFilter, monitoredIds, slotCount]);
 
-  const handleResyLogout = async () => {
-    await fetch("/api/resy-auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "logout" }),
-    });
-    setResyAuth({ authenticated: false });
-    addLog("info", "auth", "Logged out");
-  };
-
-  const handleSwitchProfile = (name: string) => {
-    setActiveProfile(name);
-    setActiveProfileName(name);
-    authRestoreAttempted.current = false;
-    const s = loadSettings(name);
-    setSettings(s);
-    setResyAuth(null);
-    if (s.monitoredIds.length > 0) setMonitoredIds(new Set(s.monitoredIds));
-    else setMonitoredIds(new Set(resyRestaurants.map((r) => r.id)));
-    if (s.autoBookIds.length > 0) setAutoBookIds(new Set(s.autoBookIds));
-    else setAutoBookIds(new Set());
-    // Clear slot state on profile switch
-    setAllSlots(new Map());
-    setNewSlotIds(new Set());
-    setLastCheckedMap(new Map());
-    setPollCount(0);
-  };
-
-  const handleCreateProfile = (name: string) => {
-    addProfile(name);
-    setProfiles(getProfiles());
-    handleSwitchProfile(name);
-  };
-
-  const handleDeleteProfile = (name: string) => {
-    deleteProfile(name);
-    const remaining = getProfiles();
-    setProfiles(remaining.length > 0 ? remaining : ["Default"]);
-    if (remaining.length === 0) {
-      addProfile("Default");
-      setProfiles(["Default"]);
-    }
-    handleSwitchProfile(remaining.length > 0 ? remaining[0] : "Default");
-  };
-
-  // --- Memoized derived values ---
-
-  const debugErrorCount = useMemo(
-    () => debugLog.filter((e) => e.level === "error").length,
-    [debugLog],
-  );
-  const monitoredNames = useMemo(
-    () => resyRestaurants.filter((r) => monitoredIds.has(r.id)).map((r) => r.name),
-    [monitoredIds],
-  );
-  const autoBookNames = useMemo(
-    () => resyRestaurants.filter((r) => autoBookIds.has(r.id)).map((r) => r.name),
-    [autoBookIds],
-  );
-
-  const getFilteredSlots = useCallback(
-    (restaurantId: string): AvailabilitySlot[] => {
-      const raw = allSlots.get(restaurantId) ?? [];
-      if (!settings) return raw;
-      return filterSlotsBySettings(raw, settings);
-    },
-    [allSlots, settings],
-  );
-
-  const getExternalSlots = useCallback(
-    (restaurantId: string) => externalSlots[restaurantId] ?? [],
-    [externalSlots],
-  );
-
-  const filtered = resyRestaurants.filter((r) => {
-    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms" || r.reservationMethod === "doordash"
-      ? getExternalSlots(r.id).length
-      : getFilteredSlots(r.id).length;
-    if (filterMode === "available" && cnt === 0) return false;
-    if (filterMode === "monitored" && !monitoredIds.has(r.id)) return false;
-    if (cityFilter !== "all" && r.city !== cityFilter) return false;
-    if (mealFilter !== "all" && !r.category?.includes(mealFilter)) return false;
-    if (search) {
-      const q = search.toLowerCase();
-      return r.name.toLowerCase().includes(q) || r.neighborhood.toLowerCase().includes(q) || r.cuisine.toLowerCase().includes(q);
-    }
-    return true;
-  });
-
-  const sorted = [...filtered].sort((a, b) => {
-    const aSlots = a.reservationMethod === "opentable" || a.reservationMethod === "sevenrooms" || a.reservationMethod === "doordash"
-      ? getExternalSlots(a.id).length : getFilteredSlots(a.id).length;
-    const bSlots = b.reservationMethod === "opentable" || b.reservationMethod === "sevenrooms" || b.reservationMethod === "doordash"
-      ? getExternalSlots(b.id).length : getFilteredSlots(b.id).length;
-    if (aSlots > 0 && bSlots === 0) return -1;
-    if (bSlots > 0 && aSlots === 0) return 1;
-    return a.name.localeCompare(b.name);
-  });
-
-  const totalSlots = resyRestaurants.reduce((sum, r) => {
-    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms" || r.reservationMethod === "doordash"
-      ? getExternalSlots(r.id).length : getFilteredSlots(r.id).length;
-    return sum + cnt;
-  }, 0);
-  const totalNewSlots = newSlotIds.size;
-  const isAdmin = loggedInUser?.toLowerCase() === "garrett";
+  const totalSlots = useMemo(() => liveRestaurants.reduce((sum, r) => sum + slotCount(r.id), 0), [slotCount]);
+  const availableCities = useMemo(() => new Set(liveRestaurants.map((r) => r.city)), []);
 
   if (!settings) return null;
 
-  // Show login page if user hasn't logged in yet
-  if (!loggedInUser) {
-    return (
-      <LoginPage
-        onLogin={(username) => {
-          sessionStorage.setItem("wolfepack:user", username);
-          setLoggedInUser(username);
-          const existing = getProfiles();
-          if (!existing.includes(username)) {
-            handleCreateProfile(username);
-          } else {
-            handleSwitchProfile(username);
-          }
-        }}
-      />
-    );
-  }
+  const partySize = settings.partySize;
+  const partyChoices = Array.from(new Set([2, 3, 4, partySize])).sort((a, b) => a - b);
+  const statusText = isPolling
+    ? scanProgress ? `Scanning ${scanProgress.restaurant.split(",")[0]}…` : "Scanning…"
+    : lastPollTime ? `Checked ${timeAgo(lastPollTime)}` : "Starting…";
 
   return (
-    <div className="min-h-screen bg-cream">
-      {/* Header */}
-      <header className="sticky top-0 z-30 bg-charcoal text-white">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-3 sm:py-4">
-          <div className="flex items-center justify-between">
-            <div className="min-w-0">
-              <h1 className="font-serif text-xl sm:text-2xl tracking-tight">WolfePack Eats</h1>
-              <p className="text-stone-400 text-[10px] sm:text-xs mt-0.5 tracking-wide truncate">
-                {activeProfileName && <span className="text-stone-300">{activeProfileName}</span>}
-                {activeProfileName && " · "}
-                Monitoring {monitoredIds.size} restaurants
-              </p>
-            </div>
-            <div className="flex items-center gap-2 sm:gap-4">
-              {/* Status indicator */}
-              <div className="flex items-center gap-1.5 text-[10px] sm:text-xs text-stone-400">
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    isPolling ? "bg-amber-400 animate-pulse"
-                      : totalSlots > 0 ? "bg-emerald-500 animate-pulse"
-                        : "bg-stone-500"
-                  }`}
-                />
-                <span className="hidden sm:inline">
-                  {isPolling
-                    ? scanProgress ? `Scanning ${scanProgress.restaurant.split(",")[0]}...` : "Scanning..."
-                    : lastPollTime ? `Poll #${pollCount} · ${timeAgo(lastPollTime)}` : "Starting..."}
+    <AppShell
+      subtitle={`Monitoring ${monitoredIds.size} restaurants`}
+      actions={
+        <>
+          <div className="flex items-center gap-1.5 text-xs text-stone-300" aria-live="polite">
+            <span
+              aria-hidden="true"
+              className={`w-2 h-2 rounded-full shrink-0 ${isPolling ? "bg-amber-400 animate-pulse" : consecutiveFails > 0 ? "bg-red-400" : totalSlots > 0 ? "bg-emerald-500" : "bg-stone-500"}`}
+            />
+            <span className="hidden md:inline">{statusText}</span>
+            <span className="sr-only md:hidden">{statusText}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            aria-label="Settings"
+            className="flex items-center gap-1.5 text-sm text-stone-200 hover:text-white transition-colors border border-stone-600 hover:border-stone-400 px-3 h-10 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+        </>
+      }
+      belowNav={
+        isPolling && scanProgress ? (
+          <div className="border-t border-stone-700">
+            <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-2">
+              <div className="flex items-center justify-between text-xs mb-1">
+                <span className="text-stone-200 truncate">Scanning {scanProgress.restaurant.split(",")[0]}</span>
+                <span className="text-stone-300 shrink-0 ml-2">
+                  {Math.min(scanProgress.index + 1, scanProgress.total)}/{scanProgress.total}
                 </span>
               </div>
-
-              {resyAuth?.authenticated && (
-                <span className="hidden sm:inline text-xs text-emerald-400 bg-emerald-400/10 px-2 py-1 rounded-full">
-                  {resyAuth.firstName}
-                </span>
-              )}
-
-              {/* Admin: profile switcher (Garrett only) */}
-              {isAdmin && profiles.length > 1 && (
-                <select
-                  value={activeProfileName ?? ""}
-                  onChange={(e) => handleSwitchProfile(e.target.value)}
-                  className="text-xs bg-stone-800 text-stone-300 border border-stone-600 rounded-lg px-2 py-1.5"
-                >
-                  {profiles.map((p) => (
-                    <option key={p} value={p}>{p}</option>
-                  ))}
-                </select>
-              )}
-
-              <button
-                onClick={() => setShowSettings(true)}
-                className="flex items-center gap-1.5 text-sm text-stone-300 hover:text-white transition-colors border border-stone-700 hover:border-stone-500 px-2.5 sm:px-4 py-2 rounded-lg"
+              <div
+                className="h-1 bg-stone-700 rounded-full overflow-hidden"
+                role="progressbar"
+                aria-label="Scan progress"
+                aria-valuemin={0}
+                aria-valuemax={scanProgress.total}
+                aria-valuenow={Math.min(scanProgress.index + 1, scanProgress.total)}
               >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                </svg>
-                <span className="hidden sm:inline">Settings</span>
-              </button>
-
-              <button
-                onClick={() => { sessionStorage.removeItem("wolfepack:user"); setLoggedInUser(null); }}
-                className="text-xs text-stone-500 hover:text-stone-300 transition-colors"
-                title="Logout"
-              >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-                </svg>
-              </button>
+                <div
+                  className="h-full bg-gold rounded-full transition-all duration-500"
+                  style={{ width: `${(Math.min(scanProgress.index + 1, scanProgress.total) / Math.max(scanProgress.total, 1)) * 100}%` }}
+                />
+              </div>
             </div>
           </div>
-        </div>
-
-        <AppNav />
-
-        {/* Progress bar + activity feed */}
-        {isPolling && (
-          <div className="bg-charcoal/90 border-t border-stone-700">
-            <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-2">
-              {scanProgress && (
-                <div className="mb-2">
-                  <div className="flex items-center justify-between text-[10px] sm:text-xs mb-1">
-                    <span className="text-stone-300 truncate">
-                      Scanning <strong className="text-white">{scanProgress.restaurant.split(",")[0]}</strong>
-                    </span>
-                    <span className="text-stone-400 shrink-0 ml-2">
-                      {Math.min(scanProgress.index + scanProgress.restaurant.split(",").length, scanProgress.total)}/{scanProgress.total}
-                    </span>
-                  </div>
-                  <div className="h-1 bg-stone-700 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-gold rounded-full transition-all duration-500"
-                      style={{ width: `${(Math.min(scanProgress.index + scanProgress.restaurant.split(",").length, scanProgress.total) / scanProgress.total) * 100}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-              {activityFeed.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 text-[10px] sm:text-xs">
-                  {activityFeed.slice(0, 4).map((item) => (
-                    <span key={item.id} className="text-emerald-400 bg-emerald-400/10 px-2 py-0.5 rounded-full">
-                      {item.restaurant.split(",")[0]}: {item.slotCount} slot{item.slotCount !== 1 ? "s" : ""}
-                      {item.newCount > 0 && <span className="text-emerald-300 font-bold"> +{item.newCount}</span>}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </header>
-
+        ) : null
+      }
+    >
       <main className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6">
-        {/* Status Bar */}
-        <div className="mb-4 sm:mb-6 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-3 text-sm">
-            <span className="text-stone-600">
+        <h1 className="sr-only">Live availability</h1>
+
+        {/* Status bar */}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+            <span className="text-stone-700">
               <strong className="text-charcoal">{monitoredIds.size}</strong> monitored
             </span>
-            {totalSlots > 0 && (
-              <span className="text-emerald-600 font-medium">
-                {totalSlots} slot{totalSlots !== 1 ? "s" : ""}
-              </span>
+            {totalSlots > 0 && <span className="text-emerald-700 font-medium">{totalSlots} open slot{totalSlots !== 1 ? "s" : ""}</span>}
+            {newSlotIds.size > 0 && (
+              <span className="text-emerald-800 font-bold bg-emerald-100 px-2 py-0.5 rounded-full text-xs">{newSlotIds.size} NEW</span>
             )}
-            {totalNewSlots > 0 && (
-              <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded-full text-xs animate-pulse">
-                {totalNewSlots} NEW
-              </span>
+            {autoBookIds.size > 0 && (
+              <span className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">Auto-book on: {autoBookIds.size}</span>
             )}
           </div>
-          <div className="flex items-center gap-2">
-            {autoBookIds.size > 0 && (
-              <span className="text-[10px] sm:text-xs text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
-                Auto-book: {autoBookIds.size}
-              </span>
-            )}
+          <div className="flex items-center gap-1">
             <button
-              onClick={() => { const all = new Set(resyRestaurants.map((r) => r.id)); setMonitoredIds(all); persistUserState(all, autoBookIds); }}
-              className="text-xs text-stone-400 hover:text-stone-600 underline"
+              type="button"
+              onClick={() => { const all = new Set(liveRestaurants.map((r) => r.id)); setMonitoredIds(all); persistSelection(all, autoBookIds); }}
+              className="text-xs text-stone-600 hover:text-charcoal underline px-2 py-2"
             >
-              All
+              Monitor all
             </button>
             <button
-              onClick={() => { setMonitoredIds(new Set()); setAutoBookIds(new Set()); persistUserState(new Set(), new Set()); }}
-              className="text-xs text-stone-400 hover:text-stone-600 underline"
+              type="button"
+              onClick={() => { setMonitoredIds(new Set()); setAutoBookIds(new Set()); persistSelection(new Set(), new Set()); }}
+              className="text-xs text-stone-600 hover:text-charcoal underline px-2 py-2"
             >
               Clear
             </button>
             <button
-              onClick={poll}
+              type="button"
+              onClick={() => poll()}
               disabled={isPolling}
-              className="px-3 py-1.5 bg-charcoal text-white rounded-lg text-xs font-medium hover:bg-charcoal/80 transition-colors disabled:opacity-40"
+              className="px-4 py-2 bg-charcoal text-white rounded-lg text-sm font-medium hover:bg-charcoal/80 transition-colors disabled:opacity-50"
             >
-              {isPolling ? "Scanning..." : "Scan Now"}
+              {isPolling ? "Scanning…" : "Scan now"}
             </button>
           </div>
         </div>
 
-        {/* Booking Activity */}
+        {/* Honest health line */}
+        {consecutiveFails >= 1 && (
+          <div role="alert" className="mb-4 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 text-sm text-amber-900">
+            <strong>Resy could not be checked</strong> on the last {consecutiveFails} poll{consecutiveFails !== 1 ? "s" : ""} — its bot protection is refusing this server, or Resy is down.
+            Cards below show the last known tables, not current availability. Checks are slowed to about every {Math.round(60 * Math.min(2 ** consecutiveFails, 8) / 60)} min and resume on their own.
+          </div>
+        )}
+        {consecutiveFails === 0 && lastPollStats && lastPollStats.failed > 0 && (
+          <p className="mb-4 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            {lastPollStats.failed} of {lastPollStats.ok + lastPollStats.failed} restaurants could not be checked on the last poll (marked on their cards).
+          </p>
+        )}
+
+        {/* Recent bookings */}
         {bookingLog.length > 0 && (
-          <div className="mb-4 bg-white border border-stone-200 rounded-2xl p-3 sm:p-4">
-            <h2 className="text-sm font-semibold text-charcoal mb-2">Recent Bookings</h2>
-            <div className="space-y-1.5 max-h-28 overflow-y-auto">
-              {bookingLog.map((log, i) => (
-                <div
-                  key={i}
-                  className={`flex items-center justify-between px-3 py-1.5 rounded-lg text-xs ${
-                    log.status === "success" ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-600"
-                  }`}
+          <section aria-label="Recent booking attempts" className="mb-4 bg-white border border-stone-200 rounded-2xl p-3 sm:p-4">
+            <h2 className="text-sm font-semibold text-charcoal mb-2">Recent booking attempts</h2>
+            <ul className="space-y-1.5 max-h-36 overflow-y-auto">
+              {bookingLog.map((log) => (
+                <li
+                  key={log.id}
+                  className={`flex items-start justify-between gap-2 px-3 py-1.5 rounded-lg text-xs ${log.status === "success" ? "bg-emerald-50 text-emerald-800" : "bg-red-50 text-red-700"}`}
                 >
-                  <span className="truncate">{log.status === "success" ? "Booked" : "Failed"}: {log.restaurantName} {log.date} {log.time}</span>
-                  <span className="text-stone-400 shrink-0 ml-2">{timeAgo(log.timestamp)}</span>
-                </div>
+                  <span className="min-w-0 break-words">
+                    {log.status === "success" ? "Booked" : "Failed"}: {log.restaurantName} {log.date} {log.time}
+                    {log.status === "failed" && log.error ? ` — ${log.error}` : ""}
+                  </span>
+                  <span className="text-stone-500 shrink-0">{timeAgo(log.timestamp)}</span>
+                </li>
               ))}
-            </div>
-          </div>
+            </ul>
+          </section>
         )}
 
-        {/* Debug Log — admin only */}
-        {isAdmin && <div className="mb-4">
-          <button
-            onClick={() => setShowDebugLog(!showDebugLog)}
-            className="text-xs text-stone-400 hover:text-stone-600 transition-colors flex items-center gap-1 mb-2"
-          >
-            {showDebugLog ? "▼" : "▶"} Debug Log ({debugLog.length})
-            {debugErrorCount > 0 && (
-              <span className="ml-1 px-1.5 py-0.5 bg-red-900 text-red-300 rounded text-[9px] font-medium">
-                {debugErrorCount} errors
-              </span>
-            )}
-          </button>
-          {showDebugLog && (
-            <DebugPanel
-              entries={debugLog}
-              onClear={() => setDebugLog([])}
-              resyAuth={resyAuth}
-              profile={activeProfileName}
-              partySize={settings?.partySize ?? 4}
-              monitoredCount={monitoredIds.size}
-              monitoredNames={monitoredNames}
-              autoBookNames={autoBookNames}
-              pollCount={pollCount}
-              lastPollTime={lastPollTime}
-              isPolling={isPolling}
-              preferredDays={settings?.preferredDays ?? []}
-              consecutiveFails={consecutiveFails}
-            />
-          )}
-        </div>}
-
-        {/* Auth banner */}
-        {!resyAuth?.authenticated && (
-          <div className="mb-4 sm:mb-6 bg-gold/10 border border-gold/30 rounded-2xl px-4 sm:px-6 py-3 sm:py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+        {/* Resy connection banner */}
+        {!resy.isConnected && resy.state.status !== "checking" && (
+          <div className="mb-4 bg-gold/10 border border-gold/40 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div>
-              <p className="font-medium text-charcoal text-sm">Connect your Resy account</p>
-              <p className="text-xs text-stone-500 mt-0.5">Required for auto-booking. Monitor mode works without it.</p>
+              <p className="font-medium text-charcoal text-sm">
+                {resy.state.status === "invalid" ? "Your Resy login has expired" : "Connect your Resy account"}
+              </p>
+              <p className="text-xs text-stone-600 mt-0.5">Needed to book and to schedule snipes. Watching for tables works without it.</p>
             </div>
             <button
+              type="button"
               onClick={() => setShowSettings(true)}
-              className="shrink-0 px-4 py-2 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors"
+              className="shrink-0 px-4 py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors"
             >
-              Settings
+              Open Settings
             </button>
           </div>
         )}
 
-        {/* City Tabs */}
-        <div className="flex flex-wrap gap-1 mb-3">
-          {([["all", "All Cities"], ["nyc", "NYC"], ["miami", "Miami"], ["hamptons", "Hamptons"]] as const).map(([key, label]) => (
-            <button
-              key={key}
-              onClick={() => setCityFilter(key as typeof cityFilter)}
-              className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
-                cityFilter === key
-                  ? "bg-charcoal text-white"
-                  : "bg-white border border-stone-200 text-stone-500 hover:bg-stone-50"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {/* Filters */}
+        {availableCities.size > 1 && (
+          <div className="flex flex-wrap gap-1 mb-3" role="group" aria-label="City">
+            {([["all", "All cities"], ["nyc", "NYC"], ["miami", "Miami"], ["hamptons", "Hamptons"]] as const)
+              .filter(([key]) => key === "all" || availableCities.has(key))
+              .map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={cityFilter === key}
+                  onClick={() => setCityFilter(key)}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors ${cityFilter === key ? "bg-charcoal text-white" : "bg-white border border-stone-300 text-stone-700 hover:bg-stone-50"}`}
+                >
+                  {label}
+                </button>
+              ))}
+          </div>
+        )}
 
-        {/* Meal Type + Party Size Row */}
         <div className="flex flex-wrap items-center gap-2 mb-3">
-          <div className="flex gap-1">
+          <div className="flex gap-1" role="group" aria-label="Meal">
             {([["all", "All"], ["dinner", "Dinner"], ["bar", "Bar"], ["brunch", "Brunch"]] as const).map(([key, label]) => (
               <button
                 key={key}
-                onClick={() => setMealFilter(key as typeof mealFilter)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                  mealFilter === key
-                    ? "bg-gold text-white"
-                    : "bg-white border border-stone-200 text-stone-500 hover:bg-stone-50"
-                }`}
+                type="button"
+                aria-pressed={mealFilter === key}
+                onClick={() => setMealFilter(key)}
+                className={`px-3 py-2 rounded-lg text-sm font-medium transition-colors ${mealFilter === key ? "bg-charcoal text-white" : "bg-white border border-stone-300 text-stone-700 hover:bg-stone-50"}`}
               >
                 {label}
               </button>
             ))}
           </div>
-          <div className="ml-auto flex items-center gap-1.5">
-            <span className="text-xs text-stone-400">Party:</span>
-            {([2, 3, 4] as const).map((size) => (
+          <div className="ml-auto flex items-center gap-1.5" role="group" aria-label="Party size">
+            <span className="text-xs text-stone-600" aria-hidden="true">Party</span>
+            {partyChoices.map((size) => (
               <button
                 key={size}
+                type="button"
+                aria-pressed={partySize === size}
+                aria-label={`Party of ${size}`}
                 onClick={() => {
-                  setActivePartySize(size);
-                  if (settings) {
-                    const next = { ...settings, partySize: size };
-                    setSettings(next);
-                    saveSettings(next);
-                  }
+                  if (size === partySize) return;
+                  updateSettings({ partySize: size });
+                  // Slots are per party size: drop what we know and look again.
+                  setAllSlots(new Map());
+                  setExternalSlots({});
+                  setNewSlotIds(new Set());
+                  externalSeenRef.current = {};
+                  pollCycleRef.current = 0;
                 }}
-                className={`w-8 h-8 rounded-lg text-sm font-medium transition-colors ${
-                  activePartySize === size
-                    ? "bg-charcoal text-white"
-                    : "bg-white border border-stone-200 text-stone-500 hover:bg-stone-50"
-                }`}
+                className={`w-10 h-10 rounded-lg text-sm font-medium transition-colors ${partySize === size ? "bg-charcoal text-white" : "bg-white border border-stone-300 text-stone-700 hover:bg-stone-50"}`}
               >
                 {size}
               </button>
             ))}
           </div>
         </div>
+        {mealFilter === "brunch" && (
+          <p className="text-xs text-stone-600 mb-3">Brunch view: showing Sat/Sun 12:00–3:30 PM instead of your dinner windows.</p>
+        )}
 
-        {/* Search & Filter */}
         <div className="flex flex-col sm:flex-row gap-2 mb-4 sm:mb-6">
+          <label htmlFor="restaurant-search" className="sr-only">Search restaurants</label>
           <input
-            type="text"
-            placeholder="Search restaurants..."
+            id="restaurant-search"
+            type="search"
+            placeholder="Search restaurants…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="flex-1 px-3 sm:px-4 py-2.5 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50 bg-white"
+            className="flex-1 min-w-0 px-4 py-2.5 border border-stone-300 rounded-xl text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-gold/60 bg-white"
           />
-          <div className="flex gap-1">
+          <div className="flex gap-1" role="group" aria-label="Show">
             {(["all", "available", "monitored"] as const).map((mode) => (
               <button
                 key={mode}
+                type="button"
+                aria-pressed={filterMode === mode}
                 onClick={() => setFilterMode(mode)}
-                className={`px-3 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-medium transition-colors capitalize ${
-                  filterMode === mode
-                    ? "bg-charcoal text-white"
-                    : "bg-white border border-stone-200 text-stone-500 hover:bg-stone-50"
-                }`}
+                className={`flex-1 sm:flex-none px-3 sm:px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${filterMode === mode ? "bg-charcoal text-white" : "bg-white border border-stone-300 text-stone-700 hover:bg-stone-50"}`}
               >
-                {mode === "available" ? `Avail (${totalSlots})` : mode}
+                {mode === "all" ? "All" : mode === "available" ? `Open (${totalSlots})` : "Monitored"}
               </button>
             ))}
           </div>
         </div>
 
-        {/* Restaurant Grid */}
+        {/* Restaurant grid */}
         {sorted.length === 0 ? (
-          <div className="text-center py-16 text-stone-400">
+          <div className="text-center py-16 text-stone-600">
             <p className="text-base mb-2">No restaurants match</p>
             <button
-              onClick={() => { setFilterMode("all"); setSearch(""); }}
-              className="text-sm underline hover:text-stone-600"
+              type="button"
+              onClick={() => { setFilterMode("all"); setSearch(""); setMealFilter("all"); setCityFilter("all"); }}
+              className="text-sm underline hover:text-charcoal"
             >
               Clear filters
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
+          <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 list-none p-0">
             {sorted.map((r) => (
-              <RestaurantMonitorCard
-                key={r.id}
-                restaurant={r}
-                slots={getFilteredSlots(r.id)}
-                externalSlots={getExternalSlots(r.id)}
-                newSlotIds={newSlotIds}
-                isMonitored={monitoredIds.has(r.id)}
-                autoBookEnabled={autoBookIds.has(r.id)}
-                isAuthenticated={resyAuth?.authenticated ?? false}
-                onToggleMonitor={toggleMonitor}
-                onToggleAutoBook={toggleAutoBook}
-                onBook={handleBook}
-                bookingInProgress={bookingInProgress}
-                lastChecked={lastCheckedMap.get(r.id) ?? null}
-                partySize={settings?.partySize ?? 4}
-                lastBookingFailure={(() => {
-                  // #13: Find most recent failure for this restaurant (only if no subsequent success)
-                  const logs = bookingLog.filter(l => l.restaurantName === r.name);
-                  if (logs.length === 0) return null;
-                  const latest = logs[0]; // bookingLog is newest-first
-                  if (latest.status === "success") return null;
-                  return { time: latest.time, error: latest.error ?? "Unknown error", timestamp: latest.timestamp };
-                })()}
-              />
+              <li key={r.id}>
+                <RestaurantMonitorCard
+                  restaurant={r}
+                  slots={filteredResySlots.get(r.id) ?? []}
+                  externalSlots={filteredExternalSlots[r.id] ?? []}
+                  newSlotIds={newSlotIds}
+                  isMonitored={monitoredIds.has(r.id)}
+                  autoBookEnabled={autoBookIds.has(r.id)}
+                  isAuthenticated={resy.isConnected}
+                  onToggleMonitor={toggleMonitor}
+                  onToggleAutoBook={toggleAutoBook}
+                  onBook={handleBook}
+                  bookingInProgress={bookingInProgress}
+                  check={checkStates[r.id] ?? null}
+                  partySize={partySize}
+                  externalUrl={
+                    r.reservationMethod === "opentable" && r.openTableSlug ? openTableRestaurantUrl(r.openTableSlug)
+                      : r.reservationMethod === "sevenrooms" && r.sevenRoomsVenueId ? sevenRoomsBookingUrl(r.sevenRoomsVenueId, undefined, partySize)
+                      : r.website
+                  }
+                />
+              </li>
             ))}
-          </div>
+          </ul>
         )}
 
-        {latestResult?.rateLimitStats?.isBackedOff && (
-          <div className="mt-4 bg-orange-50 border border-orange-200 rounded-xl px-4 py-3 text-sm text-orange-700">
-            Rate limited — backing off {Math.round((latestResult.rateLimitStats.backoffRemaining ?? 0) / 1000)}s
-          </div>
-        )}
+        {/* Debug log */}
+        <div className="mt-8">
+          <button
+            type="button"
+            onClick={() => setShowDebugLog(!showDebugLog)}
+            aria-expanded={showDebugLog}
+            className="text-xs text-stone-600 hover:text-charcoal transition-colors flex items-center gap-1 mb-2 py-2"
+          >
+            <span aria-hidden="true">{showDebugLog ? "▼" : "▶"}</span> Activity log ({debugLog.length})
+            {debugErrorCount > 0 && (
+              <span className="ml-1 px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-[11px] font-medium">{debugErrorCount} errors</span>
+            )}
+          </button>
+          {showDebugLog && (
+            <DebugPanel
+              entries={debugLog}
+              onClear={() => setDebugLog([])}
+              resyConnected={resy.isConnected}
+              resyName={resy.state.status === "connected" ? [resy.state.account.firstName, resy.state.account.lastName].filter(Boolean).join(" ") : ""}
+              profile={user}
+              partySize={partySize}
+              monitoredCount={monitoredIds.size}
+              monitoredNames={monitoredNames}
+              autoBookNames={autoBookNames}
+              pollCount={pollCount}
+              lastPollTime={lastPollTime}
+              isPolling={isPolling}
+              preferredDays={settings.preferredDays}
+              consecutiveFails={consecutiveFails}
+            />
+          )}
+        </div>
 
-        {consecutiveFails >= 2 && (
-          <div className="mt-4 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800 flex items-center gap-2">
-            <span className="text-amber-500">⚠</span>
-            <span>
-              WAF blocking detected ({consecutiveFails}x consecutive) — poll interval extended to{" "}
-              {Math.round(60 * Math.min(Math.pow(2, consecutiveFails), 8))}s.{" "}
-              This resolves automatically as Imperva re-learns the IP.
-            </span>
-          </div>
-        )}
-
-        <footer className="mt-12 pt-6 border-t border-stone-200 text-center text-[10px] sm:text-xs text-stone-400 pb-4">
-          <p>WolfePack Eats · Monitoring {resyRestaurants.length} restaurants across Resy, OpenTable, SevenRooms &amp; DoorDash</p>
+        <footer className="mt-8 pt-6 border-t border-stone-200 text-center text-xs text-stone-600 pb-4 space-y-1">
+          <p>Checks run only while this page is open. Resy is watched and can be booked here; OpenTable, SevenRooms and DoorDash open on their own sites.</p>
         </footer>
       </main>
 
@@ -1275,23 +906,10 @@ function HomeInner() {
         open={showSettings}
         onClose={() => setShowSettings(false)}
         settings={settings}
-        onSettingsChange={(s) => {
-          // Preserve monitoredIds/autoBookIds from React state — SettingsDrawer
-          // doesn't manage these, so its copy may be stale/empty
-          const merged = { ...s, monitoredIds: Array.from(monitoredIds), autoBookIds: Array.from(autoBookIds) };
-          setSettings(merged);
-          saveSettings(merged);
-        }}
-        resyAuth={resyAuth}
-        onResyLogin={handleResyLogin}
-        onResyTokenAuth={handleResyTokenAuth}
-        onResyLogout={handleResyLogout}
-        activeProfile={activeProfileName}
-        profiles={profiles}
-        onSwitchProfile={handleSwitchProfile}
-        onCreateProfile={handleCreateProfile}
-        onDeleteProfile={handleDeleteProfile}
+        onSettingsChange={updateSettings}
+        resy={resy}
+        profile={user}
       />
-    </div>
+    </AppShell>
   );
 }

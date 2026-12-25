@@ -1,59 +1,41 @@
 import { NextResponse } from "next/server";
-import { saveBrowserCookies, getBrowserCookieStatus } from "@/lib/scheduledSnipes";
+import { requireSession } from "@/lib/auth";
+import { clearSyncedCookies, sanitizeCookieString, saveSyncedCookies, syncedCookieStatus } from "@/lib/syncedCookies";
 
-// Allow bookmarklet running on resy.com to POST here
-const CORS = {
-  "Access-Control-Allow-Origin": "https://resy.com",
-  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
-};
+// Same-origin only: the user copies the cookie text on resy.com and pastes it
+// into this app, so no CORS and no cross-site token are needed.
 
-export async function OPTIONS() {
-  return new Response(null, { status: 204, headers: CORS });
-}
-
-/** POST — receives cookies (and optionally auth token) from the in-app sync modal */
+/** POST — store the signed-in user's resy.com cookies. Body: { cookies } */
 export async function POST(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+
+  const body = (await request.json().catch(() => null)) as { cookies?: unknown } | null;
+  const clean = sanitizeCookieString(body?.cookies);
+  if (!clean) {
+    return NextResponse.json({ ok: false, error: "No usable cookies found in what you pasted." }, { status: 400 });
+  }
   try {
-    const { cookies, localStorage: ls, authToken } = await request.json() as {
-      cookies: string;
-      localStorage: Record<string, string>;
-      authToken?: string;
-    };
-
-    const parsed: Record<string, string> = {};
-    if (cookies) {
-      for (const pair of cookies.split(";")) {
-        const idx = pair.indexOf("=");
-        if (idx === -1) continue;
-        const key = pair.slice(0, idx).trim();
-        const val = pair.slice(idx + 1).trim();
-        if (key) {
-          try { parsed[key] = decodeURIComponent(val); } catch { parsed[key] = val; }
-        }
-      }
-    }
-
-    await saveBrowserCookies(cookies || "", parsed, ls || {});
-    console.log(`[CookieSync] Saved ${Object.keys(parsed).length} cookies from browser`);
-
-    return NextResponse.json({
-      ok: true,
-      count: Object.keys(parsed).length,
-      authToken: authToken || null,
-    }, { headers: CORS });
+    const saved = await saveSyncedCookies("resy", session.userKey, clean.raw, clean.count);
+    if (!saved) return NextResponse.json({ ok: false, error: "Storage is not configured on the server." }, { status: 503 });
+    return NextResponse.json({ ok: true, count: clean.count });
   } catch (err) {
-    console.error("[CookieSync] Error:", err);
-    return NextResponse.json({ ok: false, error: String(err) }, { status: 500, headers: CORS });
+    console.error("[CookieSync] Error:", err instanceof Error ? err.message : err);
+    return NextResponse.json({ ok: false, error: "Could not save cookies." }, { status: 500 });
   }
 }
 
-/** GET — returns current sync status (polled by the in-app modal) */
-export async function GET() {
-  try {
-    const status = await getBrowserCookieStatus();
-    return NextResponse.json(status);
-  } catch {
-    return NextResponse.json({ synced: false });
-  }
+/** GET — sync status for the signed-in user. */
+export async function GET(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+  return NextResponse.json(await syncedCookieStatus("resy", session.userKey));
+}
+
+/** DELETE — forget the signed-in user's synced cookies. */
+export async function DELETE(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+  await clearSyncedCookies("resy", session.userKey);
+  return NextResponse.json({ ok: true });
 }

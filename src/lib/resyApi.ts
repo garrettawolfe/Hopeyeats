@@ -10,7 +10,15 @@
  * - Per-request header variation
  */
 
+import { nyForwardDates, nyHour } from "@/lib/nyTime";
+
 const RESY_API_BASE = "https://api.resy.com";
+
+/** Every outbound Resy request gets a hard timeout so one hung socket cannot stall a poll or a snipe. */
+const REQUEST_TIMEOUT_MS = 10_000;
+function timeoutSignal(ms: number = REQUEST_TIMEOUT_MS): AbortSignal {
+  return AbortSignal.timeout(ms);
+}
 
 // The production API key embedded in Resy's frontend JS bundle.
 const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
@@ -106,10 +114,6 @@ function randomReferer(): string {
   return REFERERS[Math.floor(Math.random() * REFERERS.length)];
 }
 
-function randomUserAgent(): string {
-  return currentPersona.userAgent;
-}
-
 // ─── Cookie Jar (Imperva WAF) ──────────────────────────────────────────────
 // Imperva/Incapsula sets cookies (visid_incap, nlbi, incap_ses) on first request.
 // Subsequent requests MUST include these cookies or get blocked with 500.
@@ -175,77 +179,6 @@ export function getCookieHeader(): string | null {
   return Array.from(cookieJar.entries())
     .map(([name, value]) => `${name}=${value}`)
     .join("; ");
-}
-
-// ─── Proxy Support ──────────────────────────────────────────────────────────
-
-interface ProxyConfig {
-  host: string;
-  port: number;
-  username?: string;
-  password?: string;
-}
-
-let proxyList: ProxyConfig[] = [];
-
-// Auto-load proxies from env var on module init
-// PROXY_URLS format: comma-separated "host:port:user:pass" or "host:port" strings
-if (process.env.PROXY_URLS) {
-  const entries = process.env.PROXY_URLS.split(",").map((s) => s.trim()).filter(Boolean);
-  proxyList = entries.map((p) => {
-    const parts = p.split(":");
-    return { host: parts[0], port: parseInt(parts[1]), username: parts[2], password: parts[3] };
-  });
-  console.log(`[Resy] Loaded ${proxyList.length} proxies from PROXY_URLS env`);
-}
-
-/**
- * Set proxy list for rotating through. Format: "host:port:username:password"
- */
-export function setProxies(proxies: string[]): void {
-  proxyList = proxies.map(p => {
-    const parts = p.split(":");
-    return {
-      host: parts[0],
-      port: parseInt(parts[1]),
-      username: parts[2],
-      password: parts[3],
-    };
-  });
-  console.log(`[Resy] Loaded ${proxyList.length} proxies`);
-}
-
-function getRandomProxy(): ProxyConfig | null {
-  if (proxyList.length === 0) return null;
-  return proxyList[Math.floor(Math.random() * proxyList.length)];
-}
-
-/**
- * Build a proxied fetch URL. Note: In serverless environments (Vercel),
- * native fetch doesn't support SOCKS/HTTP proxies directly.
- * This provides the infrastructure for when a proxy agent is available.
- * For Vercel, consider using a proxy service URL instead.
- */
-export function getProxyUrl(): string | null {
-  const proxy = getRandomProxy();
-  if (!proxy) return null;
-  const auth = proxy.username ? `${proxy.username}:${proxy.password}@` : "";
-  return `http://${auth}${proxy.host}:${proxy.port}`;
-}
-
-// ─── Anti-Detection: Randomized Delays ───────────────────────────────────────
-
-/** Random delay between min and max milliseconds (uniform distribution). */
-function randomDelay(minMs: number, maxMs: number): Promise<void> {
-  const delay = minMs + Math.random() * (maxMs - minMs);
-  return new Promise((resolve) => setTimeout(resolve, delay));
-}
-
-/** Add gaussian-like jitter to a base delay. Returns ms. */
-function jitteredDelay(baseMs: number, jitterPercent: number = 0.3): number {
-  const jitter = baseMs * jitterPercent;
-  const r = (Math.random() + Math.random() + Math.random()) / 3;
-  return Math.max(100, baseMs + (r - 0.5) * 2 * jitter);
 }
 
 // ─── Anti-Detection: Rate Limit Tracking ─────────────────────────────────────
@@ -401,13 +334,15 @@ export async function warmUpImperva(): Promise<void> {
       method: "GET",
       headers: commonHeaders,
       redirect: "follow",
+      signal: timeoutSignal(),
     });
     captureResponseCookies(r1);
 
     // Step 2: Hit api.resy.com to get Imperva cookies for the API domain
     // (may use a different Imperva site ID)
     const cookiesSoFar = getCookieHeader();
-    const r2 = await fetch("https://api.resy.com/3/venue?url_slug=lartusi&location_id=1", {
+    const r2 = await fetch("https://api.resy.com/3/venue?url_slug=lartusi-ny&location=new-york-ny", {
+      signal: timeoutSignal(),
       method: "GET",
       headers: {
         ...commonHeaders,
@@ -462,12 +397,16 @@ export async function warmUpVenue(venueUrl: string): Promise<void> {
         ...(getCookieHeader() ? { Cookie: getCookieHeader()! } : {}),
       },
       redirect: "follow",
+      signal: timeoutSignal(),
     });
     captureResponseCookies(r1);
 
     // 2. Hit the API venue endpoint with the page URL as Referer
-    const r2 = await fetch(`https://api.resy.com/3/venue?url_slug=${encodeURIComponent(venueUrl.split("/").pop() ?? "")}&location_id=1`, {
+    const venueRef = parseResyVenueUrl(venueUrl);
+    if (!venueRef) return;
+    const r2 = await fetch(`https://api.resy.com/3/venue?url_slug=${encodeURIComponent(venueRef.slug)}&location=${encodeURIComponent(venueRef.city)}`, {
       method: "GET",
+      signal: timeoutSignal(),
       headers: {
         ...buildHeaders(),
         Referer: venueUrl,
@@ -612,26 +551,46 @@ export function buildHeaders(authToken?: string): Record<string, string> {
 // ─── API Methods ─────────────────────────────────────────────────────────────
 
 /**
- * Fetch available reservation slots for a venue on a given date.
- * Minimal delay version — caller is responsible for rate limiting.
+ * Why an availability check produced no data. "No slots" is NOT one of these:
+ * a successful check with zero slots is `{ ok: true }` with an empty list.
  */
-export async function findAvailability(
+export type CheckFailure =
+  | "blocked"          // WAF / bot protection refused the request (403, or 5xx with no API body)
+  | "rate_limited"     // 429, or we are inside our own backoff window
+  | "venue_not_found"  // Resy answered but does not know this venue id
+  | "error";           // network error, timeout, unexpected status
+
+export type FindResult =
+  | { ok: true; data: ResyFindResponse }
+  | { ok: false; reason: CheckFailure; status?: number };
+
+/** Split https://resy.com/cities/<city>/venues/<slug> into its parts. */
+export function parseResyVenueUrl(url: string): { city: string; slug: string } | null {
+  const m = url.match(/\/cities\/([^/]+)\/venues\/([^/?#]+)/);
+  return m ? { city: m[1], slug: m[2] } : null;
+}
+
+/**
+ * Fetch available reservation slots for a venue on a given date, saying
+ * explicitly whether the check worked. Never sleeps through a backoff window:
+ * callers get "rate_limited" immediately and decide what to do.
+ */
+export async function findAvailabilityDetailed(
   venueId: number,
   date: string,
   partySize: number = 2,
   authToken?: string,
   venueName?: string,
-): Promise<ResyFindResponse | null> {
+  options: { minGapMs?: number } = {},
+): Promise<FindResult> {
   if (isBackedOff()) {
-    const waitMs = rateLimitState.backoffUntil - Date.now();
-    console.warn(`[Resy] Rate limited — waiting ${Math.round(waitMs / 1000)}s`);
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    return { ok: false, reason: "rate_limited" };
   }
 
-  // #4: Gaussian-like jitter (150-800ms) instead of uniform 200-400ms — more human-like
+  // Space requests out a little so a poll does not arrive as one burst.
   const timeSinceLast = Date.now() - rateLimitState.lastRequestAt;
-  const r = (Math.random() + Math.random() + Math.random()) / 3; // ~gaussian centered at 0.5
-  const minGap = 150 + r * 650; // 150-800ms with center ~475ms
+  const r = (Math.random() + Math.random() + Math.random()) / 3;
+  const minGap = options.minGapMs ?? 150 + r * 650;
   if (timeSinceLast < minGap) {
     await new Promise((resolve) => setTimeout(resolve, minGap - timeSinceLast));
   }
@@ -658,13 +617,14 @@ export async function findAvailability(
       method: "POST",
       headers,
       body,
+      signal: timeoutSignal(),
     });
   } catch (err) {
     rateLimitState.pollErrors++;
     if (rateLimitState.pollErrors <= 3) {
       console.error(`[Resy] Fetch exception venue=${venueId} date=${date}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return null;
+    return { ok: false, reason: "error" };
   }
 
   // Capture Imperva cookies from every response
@@ -675,82 +635,83 @@ export async function findAvailability(
 
   const venueLabel = venueName ? `${venueId} (${venueName})` : String(venueId);
 
-  // Log first 2 requests per poll to diagnose issues
-  if (rateLimitState.pollRequestCount <= 2) {
-    console.log(`[Resy] /4/find ${response.status} venue=${venueLabel} date=${date}`);
-  }
-
-  if (response.status === 500) {
-    if (rateLimitState.pollFirst500Body === null) {
-      const respBody = await response.text().catch(() => "");
-      rateLimitState.pollFirst500Body = respBody.slice(0, 500);
-      const bodyNote = rateLimitState.pollFirst500Body ? `body="${rateLimitState.pollFirst500Body}"` : "empty body — WAF block";
-      console.log(`[Resy] First 500 venue=${venueLabel} date=${date}: ${bodyNote}`);
-    }
-    return null;
-  }
-
   if (response.status === 429) {
     rateLimitState.total429s++;
     rateLimitState.consecutiveErrors++;
     const backoff = calculateBackoff();
     rateLimitState.backoffUntil = Date.now() + backoff;
     console.warn(`[Resy] 429 — backing off ${Math.round(backoff / 1000)}s`);
-    return null;
+    return { ok: false, reason: "rate_limited", status: 429 };
   }
 
   if (!response.ok) {
     rateLimitState.consecutiveErrors++;
-    if (rateLimitState.pollRequestCount <= 3) {
-      const text = await response.text().catch(() => "");
-      console.log(`[Resy] /4/find ${response.status} venue=${venueId}: ${text.slice(0, 300)}`);
+    const text = await response.text().catch(() => "");
+    if (rateLimitState.pollFirst500Body === null) {
+      rateLimitState.pollFirst500Body = text.slice(0, 300);
+      console.log(`[Resy] /4/find ${response.status} venue=${venueLabel} date=${date}: ${text ? text.slice(0, 200) : "empty body"}`);
     }
-    return null;
+    // Resy's own API errors are JSON. A 403, or a 5xx without a JSON body, is
+    // the WAF in front of it.
+    const looksLikeApiJson = text.trim().startsWith("{");
+    const blocked = response.status === 403 || (response.status >= 500 && !looksLikeApiJson);
+    return { ok: false, reason: blocked ? "blocked" : "error", status: response.status };
+  }
+
+  let data: ResyFindResponse;
+  try {
+    data = (await response.json()) as ResyFindResponse;
+  } catch {
+    return { ok: false, reason: "error", status: response.status };
   }
 
   rateLimitState.consecutiveErrors = 0;
   rateLimitState.pollFirst200 = true;
-  const data: ResyFindResponse = await response.json();
-  const slotCount = data.results?.venues?.[0]?.slots?.length ?? 0;
-  if (slotCount > 0 && rateLimitState.pollRequestCount <= 5) {
-    console.log(`[Resy] Found ${slotCount} slots venue=${venueId} date=${date}`);
+
+  // A known venue comes back as one entry (possibly with zero slots). An empty
+  // venue list means Resy does not recognise the id: that is a data problem,
+  // not "fully booked".
+  if (!Array.isArray(data.results?.venues) || data.results.venues.length === 0) {
+    return { ok: false, reason: "venue_not_found", status: 200 };
   }
-  return data;
+  return { ok: true, data };
+}
+
+/** Back-compat wrapper: data on success, null on any failure. Prefer the detailed form. */
+export async function findAvailability(
+  venueId: number,
+  date: string,
+  partySize: number = 2,
+  authToken?: string,
+  venueName?: string,
+): Promise<ResyFindResponse | null> {
+  const result = await findAvailabilityDetailed(venueId, date, partySize, authToken, venueName);
+  return result.ok ? result.data : null;
 }
 
 /**
- * Resolve a venue URL slug to a numeric venue ID via the Resy API.
+ * Resolve a Resy venue page URL to its numeric venue ID via the Resy API.
  */
-export async function resolveVenueId(urlSlug: string): Promise<number | null> {
-  if (isBackedOff()) {
-    await new Promise((resolve) =>
-      setTimeout(resolve, rateLimitState.backoffUntil - Date.now()),
-    );
-  }
+export async function resolveVenueId(venueUrl: string): Promise<number | null> {
+  const ref = parseResyVenueUrl(venueUrl);
+  if (!ref || isBackedOff()) return null;
 
-  const params = new URLSearchParams({
-    url_slug: urlSlug,
-    location_id: "1",
-  });
-
-  const url = `${RESY_API_BASE}/3/venue?${params}`;
+  const params = new URLSearchParams({ url_slug: ref.slug, location: ref.city });
   rateLimitState.lastRequestAt = Date.now();
   rateLimitState.totalRequests++;
 
   try {
-    const response = await fetch(url, {
+    const response = await fetch(`${RESY_API_BASE}/3/venue?${params}`, {
       method: "GET",
       headers: buildHeaders(),
+      signal: timeoutSignal(),
     });
-
     if (!response.ok) {
-      const body = await response.text().catch(() => "");
-      console.log(`[Resy] /3/venue ${response.status} for ${urlSlug}: ${body.slice(0, 200)}`);
+      console.log(`[Resy] /3/venue ${response.status} for ${ref.slug}`);
       return null;
     }
-
     const data = await response.json();
-    return data?.id?.resy ?? null;
+    return typeof data?.id?.resy === "number" ? data.id.resy : null;
   } catch {
     return null;
   }
@@ -808,97 +769,110 @@ export function parseSlots(
   });
 }
 
-// ─── Calendar Endpoint (Two-Phase Optimization) ─────────────────────────────
+// ─── Venue Calendar ──────────────────────────────────────────────────────────
 
-interface CalendarDay {
-  date: string;
-  inventory: {
-    reservation?: string;
-  };
-}
-
-interface CalendarResponse {
-  scheduled?: CalendarDay[];
-  last_calendar_day?: string;
-}
+export type CalendarResult =
+  | {
+      ok: true;
+      /** dates Resy reports as having bookable reservation inventory */
+      availableDates: string[];
+      /** every date in the venue's currently open booking window */
+      scheduledDates: string[];
+      /** last date Resy currently lets anyone book (end of the advance window) */
+      lastCalendarDay: string | null;
+    }
+  | { ok: false; reason: CheckFailure; status?: number };
 
 /**
- * Fetch the venue calendar to discover which dates have availability.
- * Returns only dates with available inventory.
+ * One request that says, for a whole date range, which days have any
+ * reservation inventory for a party size. Lets a poll cover a venue's entire
+ * booking window and then look closely only at days that are not sold out.
  */
-async function fetchVenueCalendar(
+export async function fetchVenueCalendar(
   venueId: number,
   startDate: string,
   endDate: string,
   partySize: number,
   authToken?: string,
-): Promise<string[]> {
-  if (isBackedOff()) {
-    const waitMs = rateLimitState.backoffUntil - Date.now();
-    await new Promise((resolve) => setTimeout(resolve, waitMs));
-  }
-
-  const timeSinceLast = Date.now() - rateLimitState.lastRequestAt;
-  const minGap = 500 + Math.random() * 500;
-  if (timeSinceLast < minGap) {
-    await new Promise((resolve) => setTimeout(resolve, minGap - timeSinceLast));
-  }
+): Promise<CalendarResult> {
+  if (isBackedOff()) return { ok: false, reason: "rate_limited" };
 
   const params = new URLSearchParams({
-    venue_id: venueId.toString(),
-    num_seats: partySize.toString(),
+    venue_id: String(venueId),
+    num_seats: String(partySize),
     start_date: startDate,
     end_date: endDate,
   });
-
-  const url = `${RESY_API_BASE}/4/venue/calendar?${params}`;
   rateLimitState.lastRequestAt = Date.now();
   rateLimitState.totalRequests++;
+  rateLimitState.pollRequestCount++;
 
+  let response: Response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(`${RESY_API_BASE}/4/venue/calendar?${params}`, {
       method: "GET",
       headers: buildHeaders(authToken),
+      signal: timeoutSignal(),
     });
-
-    if (response.status === 429) {
-      rateLimitState.total429s++;
-      rateLimitState.consecutiveErrors++;
-      const backoff = calculateBackoff();
-      rateLimitState.backoffUntil = Date.now() + backoff;
-      return [];
-    }
-
-    if (response.status === 500) {
-      // Log first calendar 500 to diagnose
-      if (rateLimitState.totalRequests <= 5) {
-        const body = await response.text().catch(() => "");
-        console.log(`[Resy] Calendar 500 for venue ${venueId}: ${body.slice(0, 200)}`);
-      }
-      return [];
-    }
-
-    if (!response.ok) return [];
-
-    rateLimitState.consecutiveErrors = 0;
-    const data: CalendarResponse = await response.json();
-    const scheduled = data.scheduled ?? [];
-
-    return scheduled
-      .filter((day) => day.inventory?.reservation === "available")
-      .map((day) => day.date);
   } catch {
-    return [];
+    rateLimitState.pollErrors++;
+    return { ok: false, reason: "error" };
   }
+  captureResponseCookies(response);
+  rateLimitState.pollStatusCounts[response.status] = (rateLimitState.pollStatusCounts[response.status] ?? 0) + 1;
+
+  if (response.status === 429) {
+    rateLimitState.total429s++;
+    rateLimitState.consecutiveErrors++;
+    rateLimitState.backoffUntil = Date.now() + calculateBackoff();
+    return { ok: false, reason: "rate_limited", status: 429 };
+  }
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    const looksLikeApiJson = text.trim().startsWith("{");
+    const blocked = response.status === 403 || (response.status >= 500 && !looksLikeApiJson);
+    return { ok: false, reason: blocked ? "blocked" : "error", status: response.status };
+  }
+
+  let data: { scheduled?: Array<{ date: string; inventory?: { reservation?: string } }>; last_calendar_day?: string | null };
+  try {
+    data = await response.json();
+  } catch {
+    return { ok: false, reason: "error", status: response.status };
+  }
+  rateLimitState.pollFirst200 = true;
+  const scheduled = Array.isArray(data.scheduled) ? data.scheduled : [];
+  if (scheduled.length === 0 && !data.last_calendar_day) {
+    // Resy answers an unknown / inactive venue id with an empty calendar.
+    return { ok: false, reason: "venue_not_found", status: 200 };
+  }
+  return {
+    ok: true,
+    availableDates: scheduled.filter((d) => d.inventory?.reservation === "available").map((d) => d.date),
+    scheduledDates: scheduled.map((d) => d.date),
+    lastCalendarDay: data.last_calendar_day ?? null,
+  };
 }
 
 // ─── Venue Availability Check ────────────────────────────────────────────────
 
+export interface VenueCheck {
+  slots: AvailabilitySlot[];
+  /**
+   * ok      — every date was checked; `slots` is the full answer (may be empty)
+   * partial — some dates failed; `slots` is incomplete
+   * failed  — nothing could be checked; `slots` is empty and means NOTHING
+   */
+  status: "ok" | "partial" | "failed";
+  failure?: CheckFailure;
+  datesChecked: number;
+  datesFailed: number;
+}
+
 /**
- * Check availability for a venue across a range of future dates.
- *
- * Two-phase: calendar (1 call) → /4/find only on dates with inventory.
- * Dates are checked in parallel batches of 3 for speed.
+ * Check availability for a venue across a list of dates (two at a time).
+ * Reports whether the check actually succeeded, so callers never mistake a
+ * blocked request for "no availability".
  */
 export async function checkVenueAvailability(
   venueId: number,
@@ -908,82 +882,81 @@ export async function checkVenueAvailability(
   partySize: number = 2,
   authToken?: string,
   maxDates: number = 3,
-): Promise<AvailabilitySlot[]> {
-  if (dates.length === 0) return [];
-
-  const venueStart = Date.now(); // #9: Per-restaurant timing
-  const allSlots: AvailabilitySlot[] = [];
-
+): Promise<VenueCheck> {
   const datesToCheck = dates.slice(0, Math.min(dates.length, maxDates));
+  if (datesToCheck.length === 0) {
+    return { slots: [], status: "ok", datesChecked: 0, datesFailed: 0 };
+  }
+
+  const venueStart = Date.now();
+  const allSlots: AvailabilitySlot[] = [];
+  let failed = 0;
+  let checked = 0;
+  let failure: CheckFailure | undefined;
 
   for (let i = 0; i < datesToCheck.length; i += 2) {
-    if (rateLimitState.total429s > 0 && rateLimitState.consecutiveErrors >= 3) {
-      console.warn(`[Resy] Rate limited (${rateLimitState.consecutiveErrors} 429 errors), stopping venue ${venueName}`);
+    const batch = datesToCheck.slice(i, i + 2);
+    const results = await Promise.all(
+      batch.map((date) =>
+        findAvailabilityDetailed(venueId, date, partySize, authToken, venueName).catch(
+          (): FindResult => ({ ok: false, reason: "error" }),
+        ),
+      ),
+    );
+
+    for (const result of results) {
+      checked++;
+      if (result.ok) {
+        allSlots.push(...parseSlots(result.data, venueId, venueName, resyBaseUrl, partySize));
+      } else {
+        failed++;
+        failure = failure ?? result.reason;
+      }
+    }
+
+    // No point hammering a venue id Resy does not know, or pushing through a block.
+    if (failure === "venue_not_found" || failure === "rate_limited" || (failure === "blocked" && failed === checked)) {
+      failed += datesToCheck.length - checked;
+      checked = datesToCheck.length;
       break;
     }
 
-    const batch = datesToCheck.slice(i, i + 2);
-    const results = await Promise.all(
-      batch.map(async (date) => {
-        try {
-          const response = await findAvailability(venueId, date, partySize, authToken, venueName);
-          if (response) {
-            rateLimitState.consecutiveErrors = 0;
-            return parseSlots(response, venueId, venueName, resyBaseUrl, partySize);
-          }
-          return [];
-        } catch {
-          return [];
-        }
-      }),
-    );
-
-    for (const slots of results) {
-      allSlots.push(...slots);
-    }
-
-    // #4: Gaussian-like inter-batch jitter (150-600ms)
     if (i + 2 < datesToCheck.length) {
       const r = (Math.random() + Math.random() + Math.random()) / 3;
       await new Promise((resolve) => setTimeout(resolve, 150 + r * 450));
     }
   }
 
-  // #9: Log per-restaurant timing (only for restaurants that found slots or took >2s)
   const venueMs = Date.now() - venueStart;
   if (allSlots.length > 0 || venueMs > 2000) {
-    console.log(`[Resy] ${venueName}: ${allSlots.length} slots in ${(venueMs / 1000).toFixed(1)}s (${datesToCheck.length} dates)`);
+    console.log(`[Resy] ${venueName}: ${allSlots.length} slots in ${(venueMs / 1000).toFixed(1)}s (${datesToCheck.length} dates, ${failed} failed)`);
   }
 
-  return allSlots;
+  const status = failed === 0 ? "ok" : failed >= datesToCheck.length ? "failed" : "partial";
+  return {
+    slots: allSlots,
+    status,
+    ...(failure ? { failure } : {}),
+    datesChecked: datesToCheck.length,
+    datesFailed: failed,
+  };
 }
 
-// ─── Date Helpers ────────────────────────────────────────────────────────────
+// ─── Date Helpers (New York time) ────────────────────────────────────────────
 
-export function getForwardDates(daysAhead: number): string[] {
-  const dates: string[] = [];
-  const today = new Date();
-
-  for (let i = 0; i < daysAhead; i++) {
-    const d = new Date(today);
-    d.setDate(today.getDate() + i);
-    dates.push(d.toISOString().split("T")[0]);
-  }
-
-  return dates;
+/** The next `daysAhead` dates starting today, as New York calendar dates. */
+export function getForwardDates(daysAhead: number, now: Date = new Date()): string[] {
+  return nyForwardDates(daysAhead, now);
 }
 
-export function isQuietHours(): boolean {
-  const now = new Date();
-  const etHour = (now.getUTCHours() - 5 + 24) % 24;
-  return etHour >= 2 && etHour < 7;
+export function isQuietHours(now: Date = new Date()): boolean {
+  const hour = nyHour(now);
+  return hour >= 2 && hour < 7;
 }
 
-export function getRecommendedInterval(): number {
-  const now = new Date();
-  const etHour = (now.getUTCHours() - 5 + 24) % 24;
-
-  if (etHour >= 8 && etHour < 10) return 30;
-  if (etHour >= 10 || etHour < 1) return 60;
+export function getRecommendedInterval(now: Date = new Date()): number {
+  const hour = nyHour(now);
+  if (hour >= 8 && hour < 10) return 30;
+  if (hour >= 10 || hour < 1) return 60;
   return 300;
 }

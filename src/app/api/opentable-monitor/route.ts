@@ -1,163 +1,137 @@
 import { restaurants } from "@/data/restaurants";
-import { loadOTCookies } from "@/lib/scheduledSnipes";
+import { requireSession } from "@/lib/auth";
+import {
+  BROWSER_UA,
+  classifyHttpFailure,
+  openTableAvailabilityUrl,
+  parseOpenTableAvailability,
+  summariseDateOutcomes,
+  type ExternalCheck,
+  type ExternalSlot,
+} from "@/lib/externalMonitor";
+import { nyForwardDates } from "@/lib/nyTime";
+import { filterDatesByPreference, type TimeFilters } from "@/lib/slotFilters";
+import { loadSyncedCookies } from "@/lib/syncedCookies";
 
 export const maxDuration = 60;
 
-const UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const MAX_DATES_PER_RESTAURANT = 4;
+const REQUEST_TIMEOUT_MS = 8000;
+const TIME_BUDGET_MS = 40_000;
 
-// Module-level cache so RIDs persist between cold-start-free requests
-const ridCache = new Map<string, number>();
+/** After OpenTable refuses us, do not ask again for a while (per server process). */
+const BLOCK_COOLDOWN_MS = 10 * 60 * 1000;
+let blockedUntil = 0;
 
-function delay(ms: number) {
-  return new Promise<void>((r) => setTimeout(r, ms));
-}
+type DateOutcome = { ok: true; slots: ExternalSlot[] } | { ok: false; reason: "blocked" | "error" };
 
-/** Discover numeric OpenTable RID from a slug by parsing the restaurant page. */
-async function discoverRid(slug: string, cookieHeader?: string): Promise<number | null> {
-  if (ridCache.has(slug)) return ridCache.get(slug)!;
-  try {
-    const headers: Record<string, string> = { "User-Agent": UA, Accept: "text/html" };
-    if (cookieHeader) headers["Cookie"] = cookieHeader;
-    const res = await fetch(`https://www.opentable.com/${slug}`, {
-      headers,
-      redirect: "follow",
-    });
-    if (!res.ok) return null;
-    const html = await res.text();
-    // Try __NEXT_DATA__ restaurantId first
-    const nextDataMatch = html.match(/"restaurantId"\s*:\s*(\d+)/);
-    if (nextDataMatch) {
-      const rid = parseInt(nextDataMatch[1], 10);
-      ridCache.set(slug, rid);
-      return rid;
-    }
-    // Fallback: "rid":12345 pattern
-    const ridMatch = html.match(/"rid"\s*:\s*(\d+)/);
-    if (ridMatch) {
-      const rid = parseInt(ridMatch[1], 10);
-      ridCache.set(slug, rid);
-      return rid;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/** Fetch availability for one RID, one date. Returns list of time strings. */
-async function fetchOTAvailability(
-  rid: number,
-  date: string,
-  partySize: number,
-  cookieHeader?: string,
-): Promise<string[]> {
-  const url =
-    `https://www.opentable.com/restref/api/availability` +
-    `?rid=${rid}&partySize=${partySize}` +
-    `&startTime=${date}T12:00:00&endTime=${date}T22:00:00` +
-    `&attribution=${rid}&lang=en-US`;
+async function fetchDate(rid: number, date: string, partySize: number, cookieHeader?: string): Promise<DateOutcome> {
   try {
     const headers: Record<string, string> = {
-      "User-Agent": UA,
+      "User-Agent": BROWSER_UA,
       Accept: "application/json",
       Referer: "https://www.opentable.com/",
-      "X-Requested-With": "XMLHttpRequest",
     };
-    if (cookieHeader) headers["Cookie"] = cookieHeader;
-
-    const res = await fetch(url, { headers });
-    if (!res.ok) return [];
-    const data = await res.json();
-    // Response: { availability: [{ datetime: "2026-01-15T19:00:00", ...}, ...] }
-    const slots: string[] = [];
-    const avail = data?.availability ?? data?.slots ?? [];
-    for (const slot of avail) {
-      const dt: string =
-        slot.datetime ?? slot.time ?? slot.startTime ?? "";
-      if (dt) {
-        // Extract HH:MM from ISO or time-only string
-        const timePart = dt.includes("T") ? dt.split("T")[1].slice(0, 5) : dt.slice(0, 5);
-        slots.push(timePart);
-      }
-    }
-    return slots;
+    if (cookieHeader) headers.Cookie = cookieHeader;
+    const res = await fetch(openTableAvailabilityUrl(rid, date, partySize), {
+      headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) return { ok: false, reason: classifyHttpFailure(res.status) };
+    const type = res.headers.get("content-type") ?? "";
+    // A 200 HTML page here is a bot-check interstitial, not availability.
+    if (!type.includes("json")) return { ok: false, reason: "blocked" };
+    const slots = parseOpenTableAvailability(await res.json().catch(() => null), date, partySize);
+    return slots ? { ok: true, slots } : { ok: false, reason: "error" };
   } catch {
-    return [];
+    return { ok: false, reason: "error" };
   }
 }
 
+const BLOCKED_MESSAGE =
+  "OpenTable refused the server's requests (bot protection). Use the OpenTable link, or set an availability alert in the OpenTable app.";
+
+/**
+ * POST /api/opentable-monitor
+ * Body: { restaurantIds?, partySize?, timeFilters? }
+ *
+ * Best-effort. Checks at most 4 preferred dates per restaurant, stops at the
+ * first refusal, and reports every restaurant with an explicit `status`.
+ */
 export async function POST(request: Request) {
-  const body = await request.json().catch(() => ({}));
-  const {
-    restaurantIds,
-    partySize = 2,
-    daysAhead = 14,
-  } = body as {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+
+  const body = (await request.json().catch(() => ({}))) as {
     restaurantIds?: string[];
     partySize?: number;
-    daysAhead?: number;
+    timeFilters?: TimeFilters;
   };
+  const partySize = Number.isInteger(body.partySize) && body.partySize! >= 1 && body.partySize! <= 12 ? body.partySize! : 2;
 
-  // Load OT browser cookies (synced from user's opentable.com session)
-  const otCookieData = await loadOTCookies();
-  const cookieHeader = otCookieData?.raw || undefined;
-
-  const otRestaurants = restaurants.filter(
-    (r) =>
-      r.reservationMethod === "opentable" &&
-      r.openTableSlug !== null &&
-      (!restaurantIds || restaurantIds.includes(r.id)),
+  const targets = restaurants.filter(
+    (r) => r.reservationMethod === "opentable" && (!body.restaurantIds || body.restaurantIds.includes(r.id)),
   );
+  const cookieHeader = (await loadSyncedCookies("opentable", session.userKey))?.raw;
+  const dates = filterDatesByPreference(nyForwardDates(14, new Date(), 1), body.timeFilters).slice(0, MAX_DATES_PER_RESTAURANT);
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (obj: unknown) =>
-        controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
-
+      const send = (obj: unknown) => {
+        try {
+          controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+        } catch {
+          /* client went away */
+        }
+      };
+      const started = Date.now();
       let totalFound = 0;
+      let blocked = Date.now() < blockedUntil;
 
-      for (let i = 0; i < otRestaurants.length; i++) {
-        const r = otRestaurants[i];
-        send({ type: "progress", restaurant: r.name, index: i, total: otRestaurants.length });
-
-        const slug = r.openTableSlug!;
-        // Use hardcoded RID if available, otherwise try to discover it
-        const rid = r.openTableRid ?? await discoverRid(slug);
-
-        if (!rid) {
-          send({ type: "result", restaurantId: r.id, restaurantName: r.name, platform: "opentable", slots: [] });
-          await delay(300);
-          continue;
-        }
-
-        // Check daysAhead dates
-        const today = new Date();
-        const slots: Array<{ date: string; time: string; partySize: number }> = [];
-
-        for (let d = 1; d <= daysAhead; d++) {
-          const dt = new Date(today);
-          dt.setDate(today.getDate() + d);
-          const dateStr = dt.toISOString().slice(0, 10);
-          const times = await fetchOTAvailability(rid, dateStr, partySize, cookieHeader);
-          for (const t of times) {
-            slots.push({ date: dateStr, time: t, partySize });
+      for (const r of targets) {
+        let check: ExternalCheck;
+        if (!r.openTableRid) {
+          check = { status: "unknown_venue", slots: [], message: "No verified OpenTable restaurant id — availability cannot be checked. Use the OpenTable link." };
+        } else if (blocked) {
+          check = { status: "blocked", slots: [], message: BLOCKED_MESSAGE };
+        } else if (Date.now() - started > TIME_BUDGET_MS) {
+          check = { status: "error", slots: [], message: "Not checked this round (time budget used up)." };
+        } else {
+          const outcomes: DateOutcome[] = [];
+          for (const date of dates) {
+            const outcome = await fetchDate(r.openTableRid, date, partySize, cookieHeader);
+            outcomes.push(outcome);
+            if (!outcome.ok && outcome.reason === "blocked") {
+              blocked = true;
+              blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 250));
           }
-          await delay(150);
+          check = summariseDateOutcomes(outcomes);
+          if (check.status === "blocked") check.message = BLOCKED_MESSAGE;
         }
-
-        totalFound += slots.length;
-        send({ type: "result", restaurantId: r.id, restaurantName: r.name, platform: "opentable", openTableRid: rid, openTableSlug: slug, slots });
-        await delay(500);
+        totalFound += check.slots.length;
+        send({
+          type: "result",
+          restaurantId: r.id,
+          restaurantName: r.name,
+          platform: "opentable",
+          status: check.status,
+          ...(check.message ? { message: check.message } : {}),
+          slots: check.slots,
+          checkedAt: new Date().toISOString(),
+        });
       }
-
       send({ type: "done", totalFound });
-      controller.close();
+      try {
+        controller.close();
+      } catch {
+        /* already closed */
+      }
     },
   });
 
-  return new Response(stream, {
-    headers: { "Content-Type": "application/x-ndjson" },
-  });
+  return new Response(stream, { headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" } });
 }

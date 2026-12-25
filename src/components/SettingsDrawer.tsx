@@ -1,278 +1,231 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import ResyCookieSync from "@/components/ResyCookieSync";
+import { useEffect, useId, useRef, useState } from "react";
 import { restaurants } from "@/data/restaurants";
-export interface DayTimeWindow {
-  start: string; // "18:30"
-  end: string;   // "21:30"
-}
-
-export interface BlackoutDate {
-  date: string; // YYYY-MM-DD
-  note: string;
-}
-
-export interface AppSettings {
-  // Resy credentials
-  resyEmail: string;
-  resyPassword: string;
-  resyAuthToken: string;
-  // Dining preferences
-  partySize: number;
-  preferredDays: string[];
-  dayTimeWindows: Record<string, DayTimeWindow>;
-  blackoutDates: BlackoutDate[];
-  // Per-user persistent state
-  autoBookIds: string[];
-  monitoredIds: string[];
-  // Notifications
-  browserNotificationsEnabled: boolean;
-  ntfyEnabled: boolean;
-  ntfyTopic: string;
-  webhookEnabled: boolean;
-  webhookUrl: string;
-  webhookType: "discord" | "slack" | "generic";
-  // Guest info (for SevenRooms booking)
-  guestFirstName: string;
-  guestLastName: string;
-  guestEmail: string;
-  guestPhone: string;
-}
-
-export const DEFAULT_DAY_TIME_WINDOWS: Record<string, DayTimeWindow> = {
-  wednesday: { start: "18:30", end: "20:30" },
-  thursday: { start: "18:30", end: "21:30" },
-  friday: { start: "19:30", end: "21:30" },
-  saturday: { start: "19:30", end: "21:30" },
-};
-
-export const DEFAULT_BRUNCH_TIME_WINDOWS: Record<string, DayTimeWindow> = {
-  saturday: { start: "12:00", end: "15:30" },
-  sunday: { start: "12:00", end: "15:30" },
-};
-
-const DEFAULT_SETTINGS: AppSettings = {
-  resyEmail: "",
-  resyPassword: "",
-  resyAuthToken: "",
-  partySize: 4,
-  preferredDays: ["thursday", "friday", "saturday"],
-  dayTimeWindows: DEFAULT_DAY_TIME_WINDOWS,
-  blackoutDates: [],
-  autoBookIds: [],
-  monitoredIds: [],
-  browserNotificationsEnabled: true,
-  ntfyEnabled: false,
-  ntfyTopic: "",
-  webhookEnabled: false,
-  webhookUrl: "",
-  webhookType: "discord",
-  guestFirstName: "",
-  guestLastName: "",
-  guestEmail: "",
-  guestPhone: "",
-};
-
-const DAYS = [
-  { key: "monday", label: "Mon" },
-  { key: "tuesday", label: "Tue" },
-  { key: "wednesday", label: "Wed" },
-  { key: "thursday", label: "Thu" },
-  { key: "friday", label: "Fri" },
-  { key: "saturday", label: "Sat" },
-  { key: "sunday", label: "Sun" },
-];
-
-// --- Multi-user profile storage ---
-
-const PROFILES_KEY = "wolfepack_profiles"; // string[] of profile names
-const ACTIVE_PROFILE_KEY = "wolfepack_active_profile"; // current profile name
-
-function profileStorageKey(name: string): string {
-  return `wolfepack_profile_${name.toLowerCase().replace(/\s+/g, "_")}`;
-}
-
-export function getProfiles(): string[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(PROFILES_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-export function getActiveProfile(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem(ACTIVE_PROFILE_KEY);
-}
-
-export function setActiveProfile(name: string): void {
-  localStorage.setItem(ACTIVE_PROFILE_KEY, name);
-}
-
-export function addProfile(name: string): void {
-  const profiles = getProfiles();
-  if (!profiles.includes(name)) {
-    profiles.push(name);
-    localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
-  }
-}
-
-export function deleteProfile(name: string): void {
-  const profiles = getProfiles().filter((p) => p !== name);
-  localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
-  localStorage.removeItem(profileStorageKey(name));
-  if (getActiveProfile() === name) {
-    localStorage.removeItem(ACTIVE_PROFILE_KEY);
-  }
-}
-
-export function loadSettings(profileName?: string): AppSettings {
-  if (typeof window === "undefined") return DEFAULT_SETTINGS;
-  const name = profileName ?? getActiveProfile();
-  if (!name) return DEFAULT_SETTINGS;
-
-  const stored = localStorage.getItem(profileStorageKey(name));
-  if (stored) {
-    try {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(stored) };
-    } catch {
-      return DEFAULT_SETTINGS;
-    }
-  }
-  return DEFAULT_SETTINGS;
-}
-
-export function saveSettings(s: AppSettings, profileName?: string): void {
-  const name = profileName ?? getActiveProfile();
-  if (!name) return;
-  localStorage.setItem(profileStorageKey(name), JSON.stringify(s));
-}
-
-// --- Component ---
+import ResyConnectCard from "@/components/ResyConnectCard";
+import ResyCookieSync from "@/components/ResyCookieSync";
+import { apiFetch } from "@/lib/clientApi";
+import { parseBookingTimeTo24 } from "@/lib/nyTime";
+import { SETTINGS_DAYS, type AppSettings } from "@/lib/settings";
+import { DEFAULT_DAY_WINDOW } from "@/lib/slotFilters";
+import type { UseResyAuth } from "@/lib/useResyAuth";
 
 interface Props {
   open: boolean;
   onClose: () => void;
   settings: AppSettings;
-  onSettingsChange: (s: AppSettings) => void;
-  resyAuth: { authenticated: boolean; firstName?: string; lastName?: string; authToken?: string; paymentMethodId?: number | null } | null;
-  onResyLogin: (email: string, password: string) => Promise<true | string>;
-  onResyTokenAuth: (token: string) => Promise<true | string>;
-  onResyLogout: () => void;
-  activeProfile: string | null;
-  profiles: string[];
-  onSwitchProfile: (name: string) => void;
-  onCreateProfile: (name: string) => void;
-  onDeleteProfile: (name: string) => void;
+  onSettingsChange: (patch: Partial<AppSettings>) => void;
+  resy: UseResyAuth;
+  profile: string;
 }
 
-export default function SettingsDrawer({
-  open,
-  onClose,
-  settings,
-  onSettingsChange,
-  resyAuth,
-  onResyLogin,
-  onResyTokenAuth,
-  onResyLogout,
-  activeProfile,
-  profiles,
-  onSwitchProfile,
-  onCreateProfile,
-  onDeleteProfile,
-}: Props) {
-  const [local, setLocal] = useState<AppSettings>(settings);
-  const [loginLoading, setLoginLoading] = useState(false);
-  const [loginError, setLoginError] = useState<string | null>(null);
-  const [showPassword, setShowPassword] = useState(false);
-  const [authMode, setAuthMode] = useState<"token" | "password">("token");
-  const [tokenInput, setTokenInput] = useState(settings.resyAuthToken || "");
-  const [newProfileName, setNewProfileName] = useState("");
-  const [showNewProfile, setShowNewProfile] = useState(false);
+interface CookieStatus {
+  synced: boolean;
+  syncedAt?: string;
+  cookieCount?: number;
+}
+
+interface WorkerStatus {
+  reachable?: boolean;
+  configured?: boolean;
+  reason?: string;
+  hasAuth?: boolean;
+  hasNtfy?: boolean;
+  updatedAt?: string;
+  restaurants?: Array<{ id: string; name: string; dropTime: string; advanceDays: number; partySize: number }>;
+  recentLog?: Array<{ ts: string; type: string; restaurantName?: string; date?: string; time?: string; reason?: string }>;
+}
+
+const workerCandidates = restaurants.filter(
+  (r) => (r.reservationMethod === "resy" || r.reservationMethod === "both") && r.resyVenueId,
+);
+
+function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (next: boolean) => void; label: string }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+      className={`relative shrink-0 w-11 h-6 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-charcoal ${checked ? "bg-charcoal" : "bg-stone-400"}`}
+    >
+      <span aria-hidden="true" className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${checked ? "translate-x-5" : ""}`} />
+    </button>
+  );
+}
+
+function SectionTitle({ children }: { children: React.ReactNode }) {
+  return <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">{children}</h3>;
+}
+
+export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile }: Props) {
+  const titleId = useId();
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const lastFocused = useRef<HTMLElement | null>(null);
+
   const [showCookieSync, setShowCookieSync] = useState(false);
-  const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
-  const [otCookieSyncStatus, setOtCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
-  const [showOTCookieSync, setShowOTCookieSync] = useState(false);
-  const [cfSniperExpanded, setCfSniperExpanded] = useState(false);
-  const [cfNtfyTopic, setCfNtfyTopic] = useState("");
-  const [cfEnabledIds, setCfEnabledIds] = useState<Set<string>>(new Set());
-  const [cfPartySize, setCfPartySize] = useState<Record<string, number>>({});
-  const [cfSyncing, setCfSyncing] = useState(false);
-  const [cfSyncResult, setCfSyncResult] = useState<{ ok?: boolean; error?: string; restaurantCount?: number } | null>(null);
-  const [cfWorkerStatus, setCfWorkerStatus] = useState<{ configured: boolean; hasAuth?: boolean; restaurantCount?: number } | null>(null);
+  const [resyCookies, setResyCookies] = useState<CookieStatus>({ synced: false });
+  const [otCookies, setOtCookies] = useState<CookieStatus>({ synced: false });
+  const [otScript, setOtScript] = useState<string | null>(null);
+  const [otPaste, setOtPaste] = useState("");
+  const [otMessage, setOtMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [otBusy, setOtBusy] = useState(false);
+  const [showOtSync, setShowOtSync] = useState(false);
+
+  const [workerOpen, setWorkerOpen] = useState(false);
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatus | null>(null);
+  const [workerSyncing, setWorkerSyncing] = useState(false);
+  const [workerResult, setWorkerResult] = useState<{ ok: boolean; text: string; rejected?: Array<{ name: string; reason: string }> } | null>(null);
+
+  const [newBlackoutDate, setNewBlackoutDate] = useState("");
+  const [newBlackoutNote, setNewBlackoutNote] = useState("");
+  const [notifPermission, setNotifPermission] = useState<string>("unsupported");
+
+  const loadStatuses = () => {
+    apiFetch("/api/resy-cookies").then((r) => r.json()).then(setResyCookies).catch(() => {});
+    apiFetch("/api/ot-cookies").then((r) => r.json()).then(setOtCookies).catch(() => {});
+    apiFetch("/api/cf-sync").then((r) => r.json()).then(setWorkerStatus).catch(() => setWorkerStatus({ reachable: false, reason: "Could not load Worker status." }));
+  };
 
   useEffect(() => {
     if (!open) return;
-    fetch("/api/resy-cookies")
-      .then((r) => r.json())
-      .then((d) => setCookieSyncStatus(d))
-      .catch(() => {});
-    fetch("/api/ot-cookies")
-      .then((r) => r.json())
-      .then((d) => setOtCookieSyncStatus(d))
-      .catch(() => {});
-    fetch("/api/cf-sync")
-      .then((r) => r.json())
-      .then((d) => setCfWorkerStatus(d))
-      .catch(() => {});
-  }, [open]);
-  const [newBlackoutDate, setNewBlackoutDate] = useState("");
-  const [newBlackoutNote, setNewBlackoutNote] = useState("");
-
-  useEffect(() => {
-    setLocal(settings);
-    if (settings.resyAuthToken) setTokenInput(settings.resyAuthToken);
-  }, [settings]);
-
+    lastFocused.current = document.activeElement as HTMLElement | null;
+    closeRef.current?.focus();
+    setNotifPermission(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
+    loadStatuses();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+      lastFocused.current?.focus?.();
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 
-  const update = (patch: Partial<AppSettings>) => {
-    const next = { ...local, ...patch };
-    setLocal(next);
-    onSettingsChange(next);
-    saveSettings(next);
-  };
+  const update = onSettingsChange;
 
   const toggleDay = (day: string) => {
-    const days = local.preferredDays.includes(day)
-      ? local.preferredDays.filter((d) => d !== day)
-      : [...local.preferredDays, day];
-    update({ preferredDays: days });
-  };
-
-  const handleLogin = async () => {
-    setLoginLoading(true);
-    setLoginError(null);
-    const result = await onResyLogin(local.resyEmail, local.resyPassword);
-    if (typeof result === "string") setLoginError(result);
-    setLoginLoading(false);
-  };
-
-  const handleTokenAuth = async () => {
-    const token = tokenInput.trim();
-    if (!token) return;
-    setLoginLoading(true);
-    setLoginError(null);
-    const result = await onResyTokenAuth(token);
-    if (typeof result === "string") {
-      setLoginError(result);
+    if (settings.preferredDays.includes(day)) {
+      update({ preferredDays: settings.preferredDays.filter((d) => d !== day) });
     } else {
-      update({ resyAuthToken: token });
+      // Give the day an explicit window right away so what is shown is what is used.
+      update({
+        preferredDays: [...settings.preferredDays, day],
+        dayTimeWindows: { ...settings.dayTimeWindows, [day]: settings.dayTimeWindows[day] ?? { ...DEFAULT_DAY_WINDOW } },
+      });
     }
-    setLoginLoading(false);
   };
 
-  const handleCreateProfile = () => {
-    const name = newProfileName.trim();
-    if (!name) return;
-    onCreateProfile(name);
-    setNewProfileName("");
-    setShowNewProfile(false);
+  // ── OpenTable cookie sync ──
+  const generateOtScript = async () => {
+    setOtBusy(true);
+    setOtMessage(null);
+    try {
+      const res = await apiFetch("/api/sync-token", { method: "POST" });
+      const data = (await res.json()) as { token?: string; error?: string };
+      if (!res.ok || !data.token) {
+        setOtMessage({ ok: false, text: data.error ?? "Could not create a sync token." });
+        return;
+      }
+      const endpoint = `${window.location.origin}/api/ot-cookies`;
+      setOtScript(
+        `(function(){fetch(${JSON.stringify(endpoint)},{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cookies:document.cookie,syncToken:${JSON.stringify(data.token)}})}).then(function(r){return r.json()}).then(function(d){alert(d.ok?"Synced "+d.count+" OpenTable cookies.":"Sync failed: "+d.error)}).catch(function(e){alert("Sync failed: "+e.message)})})();`,
+      );
+    } catch {
+      setOtMessage({ ok: false, text: "Network error." });
+    } finally {
+      setOtBusy(false);
+    }
   };
+
+  const submitOtPaste = async () => {
+    const raw = otPaste.trim();
+    if (!raw) return;
+    let cookies = raw;
+    if (raw.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw) as { cookies?: unknown };
+        if (typeof parsed.cookies !== "string") throw new Error("missing cookies");
+        cookies = parsed.cookies;
+      } catch {
+        setOtMessage({ ok: false, text: "That is not valid JSON with a \"cookies\" field. Paste the output of document.cookie instead." });
+        return;
+      }
+    }
+    setOtBusy(true);
+    setOtMessage(null);
+    try {
+      const res = await apiFetch("/api/ot-cookies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; count?: number; error?: string };
+      if (res.ok && data.ok) {
+        setOtMessage({ ok: true, text: `Saved ${data.count} cookies.` });
+        setOtPaste("");
+        loadStatuses();
+      } else {
+        setOtMessage({ ok: false, text: data.error ?? `Save failed (HTTP ${res.status}).` });
+      }
+    } catch {
+      setOtMessage({ ok: false, text: "Network error." });
+    } finally {
+      setOtBusy(false);
+    }
+  };
+
+  const clearCookies = async (endpoint: string) => {
+    await apiFetch(endpoint, { method: "DELETE" }).catch(() => {});
+    loadStatuses();
+  };
+
+  // ── Worker ──
+  const toggleWorkerRestaurant = (id: string) => {
+    const ids = settings.workerRestaurantIds.includes(id)
+      ? settings.workerRestaurantIds.filter((x) => x !== id)
+      : [...settings.workerRestaurantIds, id];
+    update({ workerRestaurantIds: ids });
+  };
+
+  const syncWorker = async () => {
+    if (!resy.authToken) return;
+    setWorkerSyncing(true);
+    setWorkerResult(null);
+    try {
+      const res = await apiFetch("/api/cf-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          authToken: resy.authToken,
+          ntfyTopic: settings.ntfyEnabled ? settings.ntfyTopic : undefined,
+          restaurants: settings.workerRestaurantIds.map((id) => ({ id, partySize: settings.partySize })),
+          prefs: { preferredDays: settings.preferredDays, dayTimeWindows: settings.dayTimeWindows, blackoutDates: settings.blackoutDates },
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; restaurantCount?: number; rejected?: Array<{ name: string; reason: string }> };
+      if (res.ok && data.ok) {
+        setWorkerResult({ ok: true, text: `Synced ${data.restaurantCount} restaurant${data.restaurantCount !== 1 ? "s" : ""} to the Worker.`, rejected: data.rejected });
+        loadStatuses();
+      } else {
+        setWorkerResult({ ok: false, text: data.error ?? `Sync failed (HTTP ${res.status}).` });
+      }
+    } catch {
+      setWorkerResult({ ok: false, text: "Network error." });
+    } finally {
+      setWorkerSyncing(false);
+    }
+  };
+
+  const workerReady = Boolean(workerStatus?.reachable && workerStatus.reason === undefined);
+  const inputClass = "w-full px-3 py-2 border border-stone-300 rounded-lg text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-gold/60";
 
   return (
     <>
@@ -280,315 +233,76 @@ export default function SettingsDrawer({
         open={showCookieSync}
         onClose={() => {
           setShowCookieSync(false);
-          fetch("/api/resy-cookies").then((r) => r.json()).then((d) => setCookieSyncStatus(d)).catch(() => {});
-        }}
-        onAuthToken={async (token) => {
-          const result = await onResyTokenAuth(token);
-          if (typeof result === "string") throw new Error(result);
-          update({ resyAuthToken: token });
+          loadStatuses();
         }}
       />
 
-      <div className="fixed inset-0 bg-black/40 z-40 backdrop-blur-sm" onClick={onClose} />
+      <div className="fixed inset-0 bg-black/40 z-40" onClick={onClose} aria-hidden="true" />
 
-      <div className="fixed right-0 top-0 bottom-0 w-full max-w-md bg-white z-50 shadow-2xl overflow-y-auto">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="fixed right-0 top-0 bottom-0 w-full max-w-md bg-white z-50 shadow-2xl overflow-y-auto overscroll-contain"
+      >
         <div className="p-4 sm:p-6">
-          {/* Header */}
           <div className="flex items-center justify-between mb-6">
-            <h2 className="text-lg font-semibold text-charcoal">Settings</h2>
-            <button onClick={onClose} className="p-2 hover:bg-stone-100 rounded-lg transition-colors">
-              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <h2 id={titleId} className="text-lg font-semibold text-charcoal">Settings</h2>
+            <button
+              ref={closeRef}
+              type="button"
+              onClick={onClose}
+              aria-label="Close settings"
+              className="w-10 h-10 flex items-center justify-center hover:bg-stone-100 rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-charcoal"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
               </svg>
             </button>
           </div>
 
-          {/* User Profile Switcher */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Profile</h3>
-            <div className="flex flex-wrap gap-2 mb-2">
-              {profiles.map((p) => (
-                <div key={p} className="flex items-center gap-1">
-                  <button
-                    onClick={() => onSwitchProfile(p)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                      activeProfile === p
-                        ? "bg-charcoal text-white"
-                        : "bg-stone-100 text-stone-500 hover:bg-stone-200"
-                    }`}
-                  >
-                    {p}
+          <p className="text-xs text-stone-600 mb-6">
+            Signed in as <strong>{profile}</strong>. Settings and your Resy login are saved in this browser only, under that name.
+          </p>
+
+          {/* Resy */}
+          <section className="mb-7">
+            <SectionTitle>Resy account</SectionTitle>
+            <ResyConnectCard
+              resy={resy}
+              connectedExtras={
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2">
+                  <button type="button" onClick={() => setShowCookieSync(true)} className="text-xs text-stone-700 underline py-1">
+                    Sync resy.com cookies (optional)
                   </button>
-                  {activeProfile === p && profiles.length > 1 && (
-                    <button
-                      onClick={() => onDeleteProfile(p)}
-                      className="text-stone-300 hover:text-red-400 text-xs"
-                      title="Delete profile"
-                    >
-                      <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                      </svg>
+                  <span className="text-xs text-stone-600">
+                    {resyCookies.synced ? `${resyCookies.cookieCount} cookies saved` : "none saved"}
+                  </span>
+                  {resyCookies.synced && (
+                    <button type="button" onClick={() => clearCookies("/api/resy-cookies")} className="text-xs text-stone-600 underline py-1">
+                      Remove
                     </button>
                   )}
                 </div>
-              ))}
-              {showNewProfile ? (
-                <div className="flex items-center gap-1">
-                  <input
-                    type="text"
-                    value={newProfileName}
-                    onChange={(e) => setNewProfileName(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleCreateProfile()}
-                    placeholder="Name"
-                    autoFocus
-                    className="w-24 px-2 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
-                  />
-                  <button onClick={handleCreateProfile} className="text-emerald-500 text-xs font-medium">Add</button>
-                  <button onClick={() => setShowNewProfile(false)} className="text-stone-400 text-xs">Cancel</button>
-                </div>
-              ) : (
-                <button
-                  onClick={() => setShowNewProfile(true)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium border border-dashed border-stone-300 text-stone-400 hover:bg-stone-50"
-                >
-                  + New
-                </button>
-              )}
-            </div>
+              }
+            />
           </section>
 
-          {/* Resy Account */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Resy Account</h3>
-            {resyAuth?.authenticated ? (
-              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-medium text-emerald-800">
-                      {resyAuth.firstName} {resyAuth.lastName}
-                    </p>
-                    <p className="text-xs text-emerald-600 mt-0.5">Auto-booking enabled</p>
-                    <div className="flex items-center gap-2 mt-1">
-                      <button
-                        onClick={() => setShowCookieSync(true)}
-                        className="text-[10px] text-stone-400 hover:text-stone-600 underline"
-                      >
-                        Re-sync session cookies
-                      </button>
-                      {cookieSyncStatus.synced ? (
-                        <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full">
-                          {cookieSyncStatus.cookieCount} cookies active
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-amber-500">no cookies synced</span>
-                      )}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => { update({ resyAuthToken: "" }); onResyLogout(); }}
-                    className="text-xs text-stone-400 hover:text-red-500 underline"
-                  >
-                    Logout
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex gap-1 bg-stone-100 p-0.5 rounded-lg">
-                  <button
-                    onClick={() => setAuthMode("token")}
-                    className={`flex-1 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                      authMode === "token" ? "bg-white text-charcoal shadow-sm" : "text-stone-400"
-                    }`}
-                  >
-                    Auth Token
-                  </button>
-                  <button
-                    onClick={() => setAuthMode("password")}
-                    className={`flex-1 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                      authMode === "password" ? "bg-white text-charcoal shadow-sm" : "text-stone-400"
-                    }`}
-                  >
-                    Email / Password
-                  </button>
-                </div>
-
-                {authMode === "token" ? (
-                  <>
-                    <button
-                      onClick={() => setShowCookieSync(true)}
-                      className="w-full flex items-center justify-center gap-2 px-3 py-3 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/80 transition-colors"
-                    >
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                      </svg>
-                      Sync from Resy.com
-                    </button>
-                    <div className="flex items-center justify-between -mt-1">
-                      <p className="text-[10px] text-stone-400">Opens resy.com, runs a script to grab your token + cookies.</p>
-                      {cookieSyncStatus.synced ? (
-                        <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full shrink-0 ml-2 whitespace-nowrap">
-                          {cookieSyncStatus.cookieCount} cookies
-                        </span>
-                      ) : (
-                        <span className="text-[10px] text-stone-400 shrink-0 ml-2">not synced</span>
-                      )}
-                    </div>
-                    <div className="relative flex items-center gap-2">
-                      <div className="flex-1 h-px bg-stone-200" />
-                      <span className="text-[10px] text-stone-400 shrink-0">or paste token manually</span>
-                      <div className="flex-1 h-px bg-stone-200" />
-                    </div>
-                    <textarea
-                      placeholder="Paste your Resy auth token here..."
-                      value={tokenInput}
-                      onChange={(e) => setTokenInput(e.target.value)}
-                      rows={2}
-                      className="w-full px-3 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50 font-mono text-[11px] resize-none"
-                    />
-                    <button
-                      onClick={handleTokenAuth}
-                      disabled={loginLoading || !tokenInput.trim()}
-                      className="w-full py-2.5 bg-stone-100 text-charcoal rounded-xl text-sm font-medium hover:bg-stone-200 transition-colors disabled:opacity-40"
-                    >
-                      {loginLoading ? "Validating..." : "Connect with Token"}
-                    </button>
-                    <p className="text-[10px] text-stone-400">Find token in DevTools → Network → any api.resy.com request → <strong>x-resy-auth-token</strong> header.</p>
-                  </>
-                ) : (
-                  <>
-                    <input
-                      type="email"
-                      placeholder="Resy email"
-                      value={local.resyEmail}
-                      onChange={(e) => update({ resyEmail: e.target.value })}
-                      className="w-full px-3 py-2.5 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
-                    />
-                    <div className="relative">
-                      <input
-                        type={showPassword ? "text" : "password"}
-                        placeholder="Resy password"
-                        value={local.resyPassword}
-                        onChange={(e) => update({ resyPassword: e.target.value })}
-                        className="w-full px-3 py-2.5 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50 pr-16"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-stone-400 hover:text-stone-600"
-                      >
-                        {showPassword ? "Hide" : "Show"}
-                      </button>
-                    </div>
-                    <button
-                      onClick={handleLogin}
-                      disabled={loginLoading || !local.resyEmail || !local.resyPassword}
-                      className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors disabled:opacity-40"
-                    >
-                      {loginLoading ? "Logging in..." : "Connect Resy Account"}
-                    </button>
-                    <div className="flex items-center justify-between">
-                      <p className="text-[10px] text-amber-500">Resy may block automated login. Use Auth Token if this fails.</p>
-                      <a
-                        href="https://resy.com/password-reset"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[10px] text-stone-400 hover:text-stone-600 underline shrink-0 ml-2"
-                      >
-                        Forgot password?
-                      </a>
-                    </div>
-                  </>
-                )}
-                {loginError && <p className="text-xs text-red-500">{loginError}</p>}
-              </div>
-            )}
-          </section>
-
-          {/* OpenTable Cookies */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">OpenTable Session</h3>
-            <div className="space-y-2">
-              <button
-                onClick={() => setShowOTCookieSync(true)}
-                className="w-full flex items-center justify-center gap-2 px-3 py-3 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/80 transition-colors"
-              >
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                </svg>
-                Sync from OpenTable.com
-              </button>
-              <div className="flex items-center justify-between">
-                <p className="text-[10px] text-stone-400">Required to monitor OpenTable availability.</p>
-                {otCookieSyncStatus.synced ? (
-                  <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full shrink-0 ml-2 whitespace-nowrap">
-                    {otCookieSyncStatus.cookieCount} cookies active
-                  </span>
-                ) : (
-                  <span className="text-[10px] text-stone-400 shrink-0 ml-2">not synced</span>
-                )}
-              </div>
-            </div>
-            {showOTCookieSync && (
-              <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-xl space-y-2">
-                <p className="text-xs font-medium text-blue-800">Sync OpenTable Cookies</p>
-                <ol className="text-[11px] text-blue-700 space-y-1 list-decimal list-inside">
-                  <li>Open <a href="https://www.opentable.com" target="_blank" rel="noopener noreferrer" className="underline font-medium">opentable.com</a> and log in</li>
-                  <li>Open the browser console (F12 → Console)</li>
-                  <li>Paste and run this bookmarklet code:</li>
-                </ol>
-                <div className="bg-white border border-blue-200 rounded-lg p-2 font-mono text-[9px] text-stone-600 overflow-x-auto select-all cursor-text whitespace-pre-wrap break-all">
-                  {`(function(){var c=document.cookie;fetch("${typeof window !== "undefined" ? window.location.origin : ""}/api/ot-cookies",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cookies:c})}).then(function(r){return r.json()}).then(function(d){alert(d.ok?"OpenTable cookies synced! "+d.count+" cookies saved.":"Sync failed: "+d.error)}).catch(function(e){alert("Error: "+e.message)})})();`}
-                </div>
-                <p className="text-[10px] text-blue-600">Or paste the JSON response here:</p>
-                <textarea
-                  className="w-full text-[10px] p-2 border border-blue-200 rounded-lg bg-white font-mono resize-none"
-                  rows={3}
-                  placeholder={'{"cookies":"..."}'}
-                  onChange={async (e) => {
-                    const val = e.target.value.trim();
-                    if (!val) return;
-                    try {
-                      const parsed = JSON.parse(val);
-                      const res = await fetch("/api/ot-cookies", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ cookies: parsed.cookies }),
-                      });
-                      const data = await res.json();
-                      if (data.ok) {
-                        setOtCookieSyncStatus({ synced: true, cookieCount: data.count });
-                        setShowOTCookieSync(false);
-                      }
-                    } catch {}
-                  }}
-                />
-                <button
-                  onClick={() => setShowOTCookieSync(false)}
-                  className="text-xs text-stone-400 hover:text-stone-600"
-                >
-                  Close
-                </button>
-              </div>
-            )}
-          </section>
-
-          {/* Dining Preferences */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Dining Preferences</h3>
+          {/* Preferences */}
+          <section className="mb-7">
+            <SectionTitle>Dining preferences</SectionTitle>
             <div className="space-y-4">
-              <div>
-                <label className="text-xs text-stone-500 mb-1.5 block">Party Size</label>
+              <div role="group" aria-label="Party size">
+                <p className="text-xs text-stone-600 mb-1.5">Party size</p>
                 <div className="flex gap-1.5">
                   {[1, 2, 3, 4, 5, 6].map((n) => (
                     <button
                       key={n}
+                      type="button"
+                      aria-pressed={settings.partySize === n}
+                      aria-label={`Party of ${n}`}
                       onClick={() => update({ partySize: n })}
-                      className={`w-9 h-9 rounded-lg text-sm font-medium transition-colors ${
-                        local.partySize === n
-                          ? "bg-charcoal text-white"
-                          : "bg-stone-100 text-stone-500 hover:bg-stone-200"
-                      }`}
+                      className={`w-10 h-10 rounded-lg text-sm font-medium transition-colors ${settings.partySize === n ? "bg-charcoal text-white" : "bg-stone-100 text-stone-700 hover:bg-stone-200"}`}
                     >
                       {n}
                     </button>
@@ -596,434 +310,433 @@ export default function SettingsDrawer({
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs text-stone-500 mb-1.5 block">Preferred Days</label>
+              <div role="group" aria-label="Preferred days">
+                <p className="text-xs text-stone-600 mb-1.5">Preferred days</p>
                 <div className="flex gap-1">
-                  {DAYS.map((d) => (
+                  {SETTINGS_DAYS.map((d) => (
                     <button
                       key={d.key}
+                      type="button"
+                      aria-pressed={settings.preferredDays.includes(d.key)}
                       onClick={() => toggleDay(d.key)}
-                      className={`flex-1 py-1.5 rounded-lg text-[11px] font-medium transition-colors ${
-                        local.preferredDays.includes(d.key)
-                          ? "bg-charcoal text-white"
-                          : "bg-stone-100 text-stone-400 hover:bg-stone-200"
-                      }`}
+                      className={`flex-1 py-2.5 rounded-lg text-xs font-medium transition-colors ${settings.preferredDays.includes(d.key) ? "bg-charcoal text-white" : "bg-stone-100 text-stone-700 hover:bg-stone-200"}`}
                     >
                       {d.label}
                     </button>
                   ))}
                 </div>
+                {settings.preferredDays.length === 0 && (
+                  <p className="text-xs text-amber-800 mt-1.5">No days selected: every day and time is shown, and auto-book stays off.</p>
+                )}
               </div>
 
-              <div>
-                <label className="text-xs text-stone-500 mb-2 block">Time Windows</label>
-                <div className="space-y-1.5">
-                  {DAYS.filter((d) => local.preferredDays.includes(d.key)).map((d) => {
-                    const tw = local.dayTimeWindows?.[d.key] || { start: "18:00", end: "21:30" };
-                    return (
-                      <div key={d.key} className="flex items-center gap-1.5">
-                        <span className="text-[11px] font-medium text-charcoal w-8">{d.label}</span>
-                        <input
-                          type="time"
-                          value={tw.start}
-                          onChange={(e) => {
-                            const windows = { ...local.dayTimeWindows, [d.key]: { ...tw, start: e.target.value } };
-                            update({ dayTimeWindows: windows });
-                          }}
-                          className="flex-1 px-1.5 py-1 border border-stone-200 rounded text-[11px]"
-                        />
-                        <span className="text-[10px] text-stone-400">-</span>
-                        <input
-                          type="time"
-                          value={tw.end}
-                          onChange={(e) => {
-                            const windows = { ...local.dayTimeWindows, [d.key]: { ...tw, end: e.target.value } };
-                            update({ dayTimeWindows: windows });
-                          }}
-                          className="flex-1 px-1.5 py-1 border border-stone-200 rounded text-[11px]"
-                        />
-                      </div>
-                    );
-                  })}
+              {settings.preferredDays.length > 0 && (
+                <div>
+                  <p className="text-xs text-stone-600 mb-2">Time windows (earliest – latest seating)</p>
+                  <div className="space-y-1.5">
+                    {SETTINGS_DAYS.filter((d) => settings.preferredDays.includes(d.key)).map((d) => {
+                      const tw = settings.dayTimeWindows[d.key] ?? DEFAULT_DAY_WINDOW;
+                      const setWindow = (patch: Partial<typeof tw>) =>
+                        update({ dayTimeWindows: { ...settings.dayTimeWindows, [d.key]: { ...tw, ...patch } } });
+                      return (
+                        <div key={d.key} className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-charcoal w-9">{d.label}</span>
+                          <input
+                            type="time"
+                            aria-label={`${d.label} earliest time`}
+                            value={tw.start}
+                            onChange={(e) => e.target.value && setWindow({ start: e.target.value })}
+                            className="flex-1 min-w-0 px-2 py-2 border border-stone-300 rounded text-sm"
+                          />
+                          <span className="text-xs text-stone-500" aria-hidden="true">–</span>
+                          <input
+                            type="time"
+                            aria-label={`${d.label} latest time`}
+                            value={tw.end}
+                            onChange={(e) => e.target.value && setWindow({ end: e.target.value })}
+                            className="flex-1 min-w-0 px-2 py-2 border border-stone-300 rounded text-sm"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            </div>
-          </section>
-
-          {/* Blackout Dates */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Blackout Dates</h3>
-            <p className="text-[10px] text-stone-400 mb-2">Dates to skip for auto-book and notifications</p>
-            <div className="space-y-2">
-              {(local.blackoutDates ?? []).map((bd, i) => (
-                <div key={i} className="flex items-center gap-2 bg-stone-50 rounded-lg px-2.5 py-1.5">
-                  <span className="text-xs font-medium text-charcoal">{bd.date}</span>
-                  {bd.note && <span className="text-[10px] text-stone-400 truncate flex-1">{bd.note}</span>}
-                  <button
-                    onClick={() => {
-                      const dates = (local.blackoutDates ?? []).filter((_, j) => j !== i);
-                      update({ blackoutDates: dates });
-                    }}
-                    className="text-stone-300 hover:text-red-400 shrink-0"
-                  >
-                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                    </svg>
-                  </button>
-                </div>
-              ))}
-              <div className="flex gap-1.5">
-                <input
-                  type="date"
-                  value={newBlackoutDate}
-                  onChange={(e) => setNewBlackoutDate(e.target.value)}
-                  className="flex-1 px-2 py-1.5 border border-stone-200 rounded-lg text-xs"
-                />
-                <input
-                  type="text"
-                  placeholder="Note (optional)"
-                  value={newBlackoutNote}
-                  onChange={(e) => setNewBlackoutNote(e.target.value)}
-                  className="flex-1 px-2 py-1.5 border border-stone-200 rounded-lg text-xs"
-                />
-                <button
-                  onClick={() => {
-                    if (!newBlackoutDate) return;
-                    const dates = [...(local.blackoutDates ?? []), { date: newBlackoutDate, note: newBlackoutNote }];
-                    update({ blackoutDates: dates });
-                    setNewBlackoutDate("");
-                    setNewBlackoutNote("");
-                  }}
-                  className="px-2.5 py-1.5 bg-charcoal text-white rounded-lg text-xs font-medium hover:bg-charcoal/80"
-                >
-                  Add
-                </button>
-              </div>
-            </div>
-          </section>
-
-          {/* Auto-Book */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">Auto-Book</h3>
-            <div className="p-3 bg-stone-50 rounded-xl">
-              <p className="text-xs text-stone-600">
-                Click the lightning bolt on any restaurant card to enable auto-book for that restaurant.
-              </p>
-              {!resyAuth?.authenticated && (
-                <p className="text-xs text-amber-600 mt-1.5">Connect Resy account above to enable.</p>
               )}
             </div>
           </section>
 
+          {/* Blackout dates */}
+          <section className="mb-7">
+            <SectionTitle>Blackout dates</SectionTitle>
+            <p className="text-xs text-stone-600 mb-2">Dates never shown, notified or auto-booked.</p>
+            <ul className="space-y-2 mb-2">
+              {settings.blackoutDates.map((bd) => (
+                <li key={bd.date} className="flex items-center gap-2 bg-stone-50 rounded-lg pl-3 pr-1 py-1">
+                  <span className="text-xs font-medium text-charcoal">{bd.date}</span>
+                  {bd.note && <span className="text-xs text-stone-600 truncate flex-1">{bd.note}</span>}
+                  <button
+                    type="button"
+                    aria-label={`Remove blackout date ${bd.date}`}
+                    onClick={() => update({ blackoutDates: settings.blackoutDates.filter((b) => b.date !== bd.date) })}
+                    className="ml-auto w-9 h-9 flex items-center justify-center text-stone-500 hover:text-red-600 shrink-0"
+                  >
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <div className="flex flex-wrap gap-1.5">
+              <input
+                type="date"
+                aria-label="Blackout date"
+                value={newBlackoutDate}
+                onChange={(e) => setNewBlackoutDate(e.target.value)}
+                className="flex-1 min-w-[9rem] px-2 py-2 border border-stone-300 rounded-lg text-sm"
+              />
+              <input
+                type="text"
+                aria-label="Note (optional)"
+                placeholder="Note (optional)"
+                value={newBlackoutNote}
+                onChange={(e) => setNewBlackoutNote(e.target.value)}
+                className="flex-1 min-w-[8rem] px-2 py-2 border border-stone-300 rounded-lg text-sm"
+              />
+              <button
+                type="button"
+                disabled={!newBlackoutDate}
+                onClick={() => {
+                  if (!newBlackoutDate) return;
+                  const rest = settings.blackoutDates.filter((b) => b.date !== newBlackoutDate);
+                  update({ blackoutDates: [...rest, { date: newBlackoutDate, note: newBlackoutNote }].sort((a, b) => a.date.localeCompare(b.date)) });
+                  setNewBlackoutDate("");
+                  setNewBlackoutNote("");
+                }}
+                className="px-4 py-2 bg-charcoal text-white rounded-lg text-sm font-medium hover:bg-charcoal/80 disabled:opacity-50"
+              >
+                Add
+              </button>
+            </div>
+          </section>
+
+          {/* Auto-book */}
+          <section className="mb-7">
+            <SectionTitle>Auto-book (Resy)</SectionTitle>
+            <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-700 space-y-1.5 leading-relaxed">
+              <p>Tap the lightning bolt on a Resy restaurant card to turn it on for that restaurant.</p>
+              <p>
+                It books the first table for your party size on a preferred day inside that day&apos;s time window — including one that is already open — then turns itself off for that restaurant.
+                It will not book if you already hold a reservation there, or another one in the same meal period that day.
+              </p>
+              <p><strong>It only runs while the Live page is open in a browser.</strong> For booking at a known drop time with the browser closed, use the Snipe tab.</p>
+            </div>
+          </section>
+
           {/* Notifications */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-3">Notifications</h3>
+          <section className="mb-7">
+            <SectionTitle>Notifications</SectionTitle>
             <div className="space-y-3">
-              {/* Browser */}
-              <div className="flex items-center justify-between p-3 bg-stone-50 rounded-xl">
-                <div>
-                  <p className="text-xs font-medium text-charcoal">Browser notifications</p>
-                  <p className="text-[10px] text-stone-400">In-tab popup when new slots appear</p>
-                </div>
-                <button
-                  onClick={() => {
-                    if (!local.browserNotificationsEnabled) {
-                      if (typeof Notification !== "undefined" && Notification.permission === "default") {
-                        Notification.requestPermission();
+              <div className="p-3 bg-stone-50 rounded-xl">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium text-charcoal">Browser notifications</p>
+                    <p className="text-xs text-stone-600">Desktop only, and only while this page is open.</p>
+                  </div>
+                  <Toggle
+                    label="Browser notifications"
+                    checked={settings.browserNotificationsEnabled}
+                    onChange={(next) => {
+                      if (next && typeof Notification !== "undefined" && Notification.permission === "default") {
+                        Notification.requestPermission().then(setNotifPermission).catch(() => {});
                       }
-                    }
-                    update({ browserNotificationsEnabled: !local.browserNotificationsEnabled });
-                  }}
-                  className={`w-10 h-5.5 rounded-full transition-colors shrink-0 relative ${local.browserNotificationsEnabled ? "bg-charcoal" : "bg-stone-300"}`}
-                  style={{ width: 40, height: 22 }}
-                >
-                  <div className={`absolute top-0.5 w-4.5 h-4.5 rounded-full bg-white shadow-sm transition-transform ${local.browserNotificationsEnabled ? "translate-x-5" : "translate-x-0.5"}`} style={{ width: 18, height: 18, left: local.browserNotificationsEnabled ? 20 : 2 }} />
-                </button>
+                      update({ browserNotificationsEnabled: next });
+                    }}
+                  />
+                </div>
+                {settings.browserNotificationsEnabled && notifPermission !== "granted" && (
+                  <p className="text-xs text-amber-800 mt-2">
+                    {notifPermission === "unsupported"
+                      ? "This browser does not support page notifications (typical on phones). Use ntfy below for phone alerts."
+                      : notifPermission === "denied"
+                        ? "Notifications are blocked for this site in your browser settings."
+                        : "Permission not granted yet — toggle off and on to be asked."}
+                  </p>
+                )}
               </div>
 
-              {/* ntfy.sh */}
               <div className="p-3 bg-stone-50 rounded-xl space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-3">
                   <div>
-                    <p className="text-xs font-medium text-charcoal">ntfy.sh push</p>
-                    <p className="text-[10px] text-stone-400">Free mobile + desktop push (iOS/Android app)</p>
+                    <p className="text-sm font-medium text-charcoal">Phone push via ntfy</p>
+                    <p className="text-xs text-stone-600">Free ntfy app (iOS / Android). Used for new Resy tables, snipe results and the Worker.</p>
                   </div>
-                  <button
-                    onClick={() => update({ ntfyEnabled: !local.ntfyEnabled })}
-                    className={`rounded-full transition-colors shrink-0 relative ${local.ntfyEnabled ? "bg-charcoal" : "bg-stone-300"}`}
-                    style={{ width: 40, height: 22 }}
-                  >
-                    <div className={`absolute top-0.5 rounded-full bg-white shadow-sm transition-all`} style={{ width: 18, height: 18, left: local.ntfyEnabled ? 20 : 2 }} />
-                  </button>
+                  <Toggle label="ntfy push" checked={settings.ntfyEnabled} onChange={(next) => update({ ntfyEnabled: next })} />
                 </div>
-                {local.ntfyEnabled && (
+                {settings.ntfyEnabled && (
                   <div>
+                    <label htmlFor="ntfy-topic" className="text-xs text-stone-600 block mb-1">Topic name (letters, numbers, - and _)</label>
                     <input
+                      id="ntfy-topic"
                       type="text"
-                      placeholder="e.g. wolfepack-eats"
-                      value={local.ntfyTopic}
-                      onChange={(e) => update({ ntfyTopic: e.target.value })}
-                      className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      placeholder="pick-something-hard-to-guess"
+                      value={settings.ntfyTopic}
+                      onChange={(e) => update({ ntfyTopic: e.target.value.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) })}
+                      className={inputClass}
                     />
-                    {local.ntfyTopic && (
-                      <a
-                        href={`https://ntfy.sh/${local.ntfyTopic}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[10px] text-blue-500 hover:underline mt-0.5 block"
-                      >
-                        Subscribe at ntfy.sh/{local.ntfyTopic} →
-                      </a>
-                    )}
+                    <p className="text-xs text-stone-600 mt-1">
+                      Anyone who knows the topic name can read these alerts, so make it long and random. In the ntfy app, subscribe to the same topic.
+                      New-table pushes are sent only while the Live page is open.
+                    </p>
                   </div>
                 )}
               </div>
 
-              {/* Webhook */}
               <div className="p-3 bg-stone-50 rounded-xl space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-3">
                   <div>
-                    <p className="text-xs font-medium text-charcoal">Webhook</p>
-                    <p className="text-[10px] text-stone-400">Discord, Slack, or custom POST</p>
+                    <p className="text-sm font-medium text-charcoal">Webhook</p>
+                    <p className="text-xs text-stone-600">Discord, Slack, or any https endpoint.</p>
                   </div>
-                  <button
-                    onClick={() => update({ webhookEnabled: !local.webhookEnabled })}
-                    className={`rounded-full transition-colors shrink-0 relative ${local.webhookEnabled ? "bg-charcoal" : "bg-stone-300"}`}
-                    style={{ width: 40, height: 22 }}
-                  >
-                    <div className={`absolute top-0.5 rounded-full bg-white shadow-sm transition-all`} style={{ width: 18, height: 18, left: local.webhookEnabled ? 20 : 2 }} />
-                  </button>
+                  <Toggle label="Webhook" checked={settings.webhookEnabled} onChange={(next) => update({ webhookEnabled: next })} />
                 </div>
-                {local.webhookEnabled && (
+                {settings.webhookEnabled && (
                   <div className="space-y-1.5">
-                    <div className="flex gap-1">
+                    <div className="flex gap-1" role="group" aria-label="Webhook type">
                       {(["discord", "slack", "generic"] as const).map((t) => (
                         <button
                           key={t}
+                          type="button"
+                          aria-pressed={settings.webhookType === t}
                           onClick={() => update({ webhookType: t })}
-                          className={`flex-1 py-1 rounded text-[11px] font-medium transition-colors ${local.webhookType === t ? "bg-charcoal text-white" : "bg-stone-200 text-stone-500 hover:bg-stone-300"}`}
+                          className={`flex-1 py-2 rounded text-xs font-medium transition-colors ${settings.webhookType === t ? "bg-charcoal text-white" : "bg-stone-200 text-stone-700 hover:bg-stone-300"}`}
                         >
                           {t === "generic" ? "Generic" : t.charAt(0).toUpperCase() + t.slice(1)}
                         </button>
                       ))}
                     </div>
+                    <label htmlFor="webhook-url" className="sr-only">Webhook URL</label>
                     <input
+                      id="webhook-url"
                       type="url"
-                      placeholder={local.webhookType === "discord" ? "https://discord.com/api/webhooks/..." : local.webhookType === "slack" ? "https://hooks.slack.com/services/..." : "https://your-endpoint.com/hook"}
-                      value={local.webhookUrl}
-                      onChange={(e) => update({ webhookUrl: e.target.value })}
-                      className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50 font-mono"
+                      autoComplete="off"
+                      placeholder="https://…"
+                      value={settings.webhookUrl}
+                      onChange={(e) => update({ webhookUrl: e.target.value.trim() })}
+                      className={`${inputClass} font-mono`}
                     />
+                    {settings.webhookUrl && !settings.webhookUrl.startsWith("https://") && (
+                      <p className="text-xs text-amber-800">Must start with https:// or it will be ignored.</p>
+                    )}
                   </div>
                 )}
               </div>
             </div>
           </section>
 
-          {/* Guest Info */}
-          <section className="mb-6">
-            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-3">Guest Info</h3>
-            <p className="text-[11px] text-stone-400 mb-3">Required for SevenRooms bookings (Tokyo Record Bar, Pearlbox, etc.)</p>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="text-[11px] text-stone-500 mb-1 block">First name</label>
-                <input
-                  type="text"
-                  placeholder="Garrett"
-                  value={local.guestFirstName}
-                  onChange={(e) => update({ guestFirstName: e.target.value })}
-                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
-                />
-              </div>
-              <div>
-                <label className="text-[11px] text-stone-500 mb-1 block">Last name</label>
-                <input
-                  type="text"
-                  placeholder="Wolfe"
-                  value={local.guestLastName}
-                  onChange={(e) => update({ guestLastName: e.target.value })}
-                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
-                />
-              </div>
-              <div>
-                <label className="text-[11px] text-stone-500 mb-1 block">Email</label>
-                <input
-                  type="email"
-                  placeholder="you@example.com"
-                  value={local.guestEmail}
-                  onChange={(e) => update({ guestEmail: e.target.value })}
-                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
-                />
-              </div>
-              <div>
-                <label className="text-[11px] text-stone-500 mb-1 block">Phone</label>
-                <input
-                  type="tel"
-                  placeholder="2125551234"
-                  value={local.guestPhone}
-                  onChange={(e) => update({ guestPhone: e.target.value })}
-                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
-                />
-              </div>
+          {/* Other platforms */}
+          <section className="mb-7">
+            <SectionTitle>OpenTable, SevenRooms, DoorDash</SectionTitle>
+            <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-700 space-y-1.5 leading-relaxed">
+              <p><strong>SevenRooms:</strong> open tables are read from SevenRooms&apos; public booking widget about every 5 minutes. Booking happens on SevenRooms.</p>
+              <p><strong>OpenTable:</strong> OpenTable usually blocks requests from servers. When it does, the card says so and links to OpenTable — use OpenTable&apos;s own &quot;notify me&quot; alerts for those restaurants.</p>
+              <p><strong>DoorDash:</strong> not monitored at all; cards only link out.</p>
+              <p>None of these can be booked or sniped from this app.</p>
             </div>
-          </section>
 
-          {/* CF Sniper */}
-          <section className="mb-6">
             <button
-              onClick={() => setCfSniperExpanded(!cfSniperExpanded)}
-              className="w-full flex items-center justify-between mb-2"
+              type="button"
+              onClick={() => setShowOtSync((v) => !v)}
+              aria-expanded={showOtSync}
+              className="mt-2 text-xs text-stone-700 underline py-2"
             >
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider">CF Sniper</h3>
-                {cfWorkerStatus?.hasAuth ? (
-                  <span className="text-[10px] bg-emerald-50 text-emerald-600 px-1.5 py-0.5 rounded-full">active</span>
-                ) : (
-                  <span className="text-[10px] bg-stone-100 text-stone-400 px-1.5 py-0.5 rounded-full">not synced</span>
+              {showOtSync ? "Hide" : "Show"} experimental OpenTable cookie sync
+            </button>
+            {showOtSync && (
+              <div className="mt-1 p-3 bg-blue-50 border border-blue-200 rounded-xl space-y-2 text-xs text-blue-900">
+                <p>
+                  <strong>Experimental and unproven.</strong> This sends the cookies your browser has for opentable.com to this server, which then includes them in its availability requests.
+                  It has not been shown to get past OpenTable&apos;s blocking. A script can only read <code>document.cookie</code>, which leaves out HttpOnly cookies (including sign-in cookies), so the server never receives your full session.
+                  Cookies are kept for 24 hours.
+                </p>
+                <p>
+                  Status: {otCookies.synced ? `${otCookies.cookieCount} cookies saved` : "nothing saved"}
+                  {otCookies.synced && (
+                    <button type="button" onClick={() => clearCookies("/api/ot-cookies")} className="ml-2 underline px-1 py-1">Remove</button>
+                  )}
+                </p>
+                <ol className="list-decimal list-inside space-y-1">
+                  <li>
+                    <button type="button" onClick={generateOtScript} disabled={otBusy} className="px-3 py-1.5 bg-white border border-blue-300 rounded-lg font-medium disabled:opacity-50">
+                      Generate a sync script
+                    </button>{" "}
+                    (works for 10 minutes).
+                  </li>
+                  <li>Open <a href="https://www.opentable.com" target="_blank" rel="noopener noreferrer" className="underline font-medium">opentable.com</a> on a desktop browser, then DevTools → Console.</li>
+                  <li>Paste the script and press Enter. An alert says whether it worked.</li>
+                </ol>
+                {otScript && (
+                  <div>
+                    <textarea
+                      readOnly
+                      aria-label="OpenTable sync script"
+                      value={otScript}
+                      rows={4}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="w-full p-2 border border-blue-200 rounded-lg bg-white font-mono text-[11px] text-stone-700 break-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => navigator.clipboard?.writeText(otScript).then(() => setOtMessage({ ok: true, text: "Script copied." })).catch(() => setOtMessage({ ok: false, text: "Could not copy — select the text and copy it manually." }))}
+                      className="mt-1 px-3 py-1.5 bg-white border border-blue-300 rounded-lg font-medium"
+                    >
+                      Copy script
+                    </button>
+                  </div>
+                )}
+                <div>
+                  <label htmlFor="ot-paste" className="block mb-1">Or paste the output of <code>document.cookie</code> from opentable.com:</label>
+                  <textarea
+                    id="ot-paste"
+                    value={otPaste}
+                    onChange={(e) => setOtPaste(e.target.value)}
+                    rows={2}
+                    spellCheck={false}
+                    className="w-full p-2 border border-blue-200 rounded-lg bg-white font-mono text-[11px] text-stone-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={submitOtPaste}
+                    disabled={otBusy || !otPaste.trim()}
+                    className="mt-1 px-3 py-1.5 bg-charcoal text-white rounded-lg font-medium disabled:opacity-50"
+                  >
+                    Save cookies
+                  </button>
+                </div>
+                {otMessage && (
+                  <p role={otMessage.ok ? "status" : "alert"} className={otMessage.ok ? "text-emerald-800" : "text-red-700"}>{otMessage.text}</p>
                 )}
               </div>
-              <svg className={`w-4 h-4 text-stone-400 transition-transform ${cfSniperExpanded ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            )}
+          </section>
+
+          {/* Drop-time Worker */}
+          <section className="mb-6">
+            <button
+              type="button"
+              onClick={() => setWorkerOpen((v) => !v)}
+              aria-expanded={workerOpen}
+              className="w-full flex items-center justify-between py-1"
+            >
+              <span className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-charcoal uppercase tracking-wider">Drop-time Worker</span>
+                <span className={`text-[11px] px-1.5 py-0.5 rounded-full ${workerReady && workerStatus?.hasAuth ? "bg-emerald-100 text-emerald-800" : "bg-stone-200 text-stone-700"}`}>
+                  {workerStatus === null ? "checking" : !workerReady ? "not set up" : workerStatus.hasAuth ? `${workerStatus.restaurants?.length ?? 0} synced` : "nothing synced"}
+                </span>
+              </span>
+              <svg className={`w-4 h-4 text-stone-600 transition-transform ${workerOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
               </svg>
             </button>
 
-            {cfSniperExpanded && (
-              <div className="space-y-3">
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl">
-                  <p className="text-xs text-amber-800 font-medium">Auto-books at exact drop time — no browser required</p>
-                  <p className="text-[10px] text-amber-600 mt-0.5">Runs on Cloudflare&apos;s edge network, bypassing Imperva WAF. Fires every minute, books the instant slots open.</p>
+            {workerOpen && (
+              <div className="space-y-3 mt-2">
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-1.5 leading-relaxed">
+                  <p>
+                    An optional Cloudflare Worker that tries to book at a restaurant&apos;s drop time <strong>every day</strong>, with no browser open, for as long as the restaurant stays synced.
+                  </p>
+                  <p>
+                    It books one table inside your time window for that weekday, only on your preferred days, and never if you already hold a reservation that evening. It has not been verified end to end, and Resy may refuse Cloudflare&apos;s servers.
+                    Do not also schedule a Snipe for the same restaurant and date.
+                  </p>
                 </div>
 
-                {!cfWorkerStatus?.configured ? (
-                  <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-500 space-y-1">
-                    <p className="font-medium">Setup required:</p>
-                    <ol className="list-decimal list-inside space-y-1 text-[11px]">
-                      <li>Deploy CF Worker: <code className="bg-stone-200 px-1 rounded">cd cf-worker && npx wrangler deploy</code></li>
-                      <li>Add <code className="bg-stone-200 px-1 rounded">RESY_RELAY_URL</code> to Vercel env vars</li>
-                      <li>Add <code className="bg-stone-200 px-1 rounded">RESY_RELAY_SECRET</code> matching the Worker secret</li>
-                      <li>Redeploy Vercel, then sync below</li>
-                    </ol>
+                {!workerReady ? (
+                  <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-700 space-y-1">
+                    <p className="font-medium">Not available: {workerStatus?.reason ?? "checking…"}</p>
+                    <p>Setup is in <code className="bg-stone-200 px-1 rounded">cf-worker/README.md</code>: deploy the Worker, set its RELAY_SECRET, and set RESY_RELAY_URL and RESY_RELAY_SECRET on this server.</p>
                   </div>
                 ) : (
                   <>
-                    <div>
-                      <label className="text-xs text-stone-500 mb-1 block">ntfy.sh push topic</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. hopeyeats-garrett"
-                        value={cfNtfyTopic}
-                        onChange={(e) => setCfNtfyTopic(e.target.value)}
-                        className="w-full px-3 py-2 border border-stone-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
-                      />
-                      <p className="text-[10px] text-stone-400 mt-0.5">Get push notifications when reservations are booked. Subscribe at ntfy.sh/&lt;topic&gt;.</p>
-                    </div>
-
-                    <div>
-                      <label className="text-xs text-stone-500 mb-2 block">Restaurants to auto-snipe at drop time</label>
-                      <div className="space-y-2 max-h-64 overflow-y-auto">
-                        {restaurants
-                          .filter(r => r.reservationMethod === "resy" || r.reservationMethod === "both")
-                          .filter(r => r.resyVenueId)
-                          .map(r => {
-                            const isEnabled = cfEnabledIds.has(r.id);
-                            const ps = cfPartySize[r.id] ?? 2;
-                            return (
-                              <div key={r.id} className={`flex items-center gap-2 p-2 rounded-lg border transition-colors ${isEnabled ? "border-charcoal bg-charcoal/5" : "border-stone-200 bg-stone-50"}`}>
-                                <button
-                                  onClick={() => {
-                                    const next = new Set(cfEnabledIds);
-                                    if (isEnabled) next.delete(r.id); else next.add(r.id);
-                                    setCfEnabledIds(next);
-                                  }}
-                                  className={`w-8 h-4 rounded-full transition-colors shrink-0 ${isEnabled ? "bg-charcoal" : "bg-stone-300"}`}
-                                >
-                                  <div className={`w-3 h-3 rounded-full bg-white mx-0.5 transition-transform ${isEnabled ? "translate-x-4" : "translate-x-0"}`} />
-                                </button>
-                                <div className="flex-1 min-w-0">
-                                  <p className="text-xs font-medium text-charcoal truncate">{r.name}</p>
-                                  <p className="text-[10px] text-stone-400">
-                                    {r.bookingTime ?? "rolling"} · {r.advanceDays}d advance
-                                  </p>
-                                </div>
-                                {isEnabled && (
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <span className="text-[10px] text-stone-400">party</span>
-                                    {[1,2,3,4].map(n => (
-                                      <button
-                                        key={n}
-                                        onClick={() => setCfPartySize(prev => ({ ...prev, [r.id]: n }))}
-                                        className={`w-5 h-5 rounded text-[10px] font-medium ${ps === n ? "bg-charcoal text-white" : "bg-stone-200 text-stone-500"}`}
-                                      >
-                                        {n}
-                                      </button>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
+                    <fieldset>
+                      <legend className="text-xs text-stone-600 mb-2">
+                        Restaurants to book at drop time (party of {settings.partySize}). Only restaurants with a known fixed drop time can be synced.
+                      </legend>
+                      <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                        {workerCandidates.map((r) => {
+                          const dropTime = parseBookingTimeTo24(r.bookingTime);
+                          const checked = settings.workerRestaurantIds.includes(r.id);
+                          return (
+                            <label
+                              key={r.id}
+                              className={`flex items-center gap-3 p-2 rounded-lg border ${!dropTime ? "border-stone-200 bg-stone-50 opacity-60" : checked ? "border-charcoal bg-charcoal/5" : "border-stone-200"}`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked && Boolean(dropTime)}
+                                disabled={!dropTime}
+                                onChange={() => toggleWorkerRestaurant(r.id)}
+                                className="w-5 h-5 accent-charcoal shrink-0"
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-sm font-medium text-charcoal truncate">{r.name}</span>
+                                <span className="block text-xs text-stone-600">
+                                  {dropTime ? `${r.bookingTime} · ${r.advanceDays} days ahead` : "no fixed drop time known"}
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
                       </div>
-                    </div>
-
-                    {cfSyncResult && (
-                      <div className={`p-2 rounded-lg text-xs ${cfSyncResult.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-600"}`}>
-                        {cfSyncResult.ok
-                          ? `Synced ${cfSyncResult.restaurantCount} restaurants to CF Worker`
-                          : cfSyncResult.error}
-                      </div>
-                    )}
+                    </fieldset>
 
                     <button
-                      disabled={cfSyncing || !resyAuth?.authenticated || cfEnabledIds.size === 0}
-                      onClick={async () => {
-                        if (!resyAuth?.authToken) return;
-                        setCfSyncing(true);
-                        setCfSyncResult(null);
-                        const authToken = resyAuth.authToken;
-                        const paymentMethodId = resyAuth.paymentMethodId ?? 0;
-                        const enabledRestaurants = restaurants
-                          .filter(r => cfEnabledIds.has(r.id) && r.resyVenueId)
-                          .map(r => ({
-                            id: r.id,
-                            name: r.name,
-                            resyVenueId: r.resyVenueId!,
-                            advanceDays: r.advanceDays,
-                            bookingTime: r.bookingTime ? r.bookingTime.replace(/\s*(AM|PM)\s*ET.*/i, "").replace(/:00$/, "").trim() : "10:00",
-                            partySize: cfPartySize[r.id] ?? 2,
-                            preferredTimes: [],
-                            enabled: true,
-                          }));
-                        try {
-                          const res = await fetch("/api/cf-sync", {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ authToken, paymentMethodId, ntfyTopic: cfNtfyTopic || undefined, restaurants: enabledRestaurants }),
-                          });
-                          const data = await res.json();
-                          setCfSyncResult(data);
-                        } catch (e) {
-                          setCfSyncResult({ error: String(e) });
-                        } finally {
-                          setCfSyncing(false);
-                        }
-                      }}
-                      className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors disabled:opacity-40"
+                      type="button"
+                      disabled={workerSyncing || !resy.authToken}
+                      onClick={syncWorker}
+                      className="w-full py-2.5 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/90 transition-colors disabled:opacity-50"
                     >
-                      {cfSyncing ? "Syncing..." : `Sync ${cfEnabledIds.size} restaurant${cfEnabledIds.size !== 1 ? "s" : ""} to CF Sniper`}
+                      {workerSyncing
+                        ? "Syncing…"
+                        : settings.workerRestaurantIds.length === 0
+                          ? "Sync (turns the Worker off for all restaurants)"
+                          : `Sync ${settings.workerRestaurantIds.length} restaurant${settings.workerRestaurantIds.length !== 1 ? "s" : ""}, your windows and Resy login`}
                     </button>
+                    {!resy.authToken && <p className="text-xs text-amber-800">Connect your Resy account first.</p>}
+                    <p className="text-xs text-stone-600">Changes to restaurants, days, time windows or party size take effect on the Worker only after you sync again.</p>
 
-                    {!resyAuth?.authenticated && (
-                      <p className="text-[10px] text-amber-500">Connect Resy account first.</p>
+                    {workerResult && (
+                      <div role={workerResult.ok ? "status" : "alert"} className={`p-2 rounded-lg text-xs ${workerResult.ok ? "bg-emerald-50 text-emerald-800" : "bg-red-50 text-red-700"}`}>
+                        <p>{workerResult.text}</p>
+                        {workerResult.rejected && workerResult.rejected.length > 0 && (
+                          <ul className="mt-1 list-disc list-inside">
+                            {workerResult.rejected.map((r) => <li key={r.name}>Not synced — {r.name}: {r.reason}</li>)}
+                          </ul>
+                        )}
+                      </div>
                     )}
-                    {cfEnabledIds.size === 0 && resyAuth?.authenticated && (
-                      <p className="text-[10px] text-stone-400">Enable at least one restaurant above.</p>
+
+                    {workerStatus?.recentLog && workerStatus.recentLog.length > 0 && (
+                      <div>
+                        <p className="text-xs font-medium text-stone-700 mb-1">Recent Worker activity</p>
+                        <ul className="space-y-1 max-h-40 overflow-y-auto text-xs text-stone-700">
+                          {workerStatus.recentLog.map((e, i) => (
+                            <li key={`${e.ts}-${i}`} className="bg-stone-50 rounded px-2 py-1">
+                              <span className="text-stone-500">{new Date(e.ts).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</span>{" "}
+                              <strong>{e.type === "booked" ? "Booked" : e.type === "uncertain" ? "Check Resy" : e.type === "skipped" ? "Skipped" : "No booking"}</strong>{" "}
+                              {e.restaurantName} {e.date}{e.time ? ` ${e.time}` : ""}{e.reason ? ` — ${e.reason}` : ""}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                   </>
                 )}
               </div>
             )}
           </section>
-
         </div>
       </div>
     </>

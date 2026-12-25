@@ -7,7 +7,8 @@ import { formatEntry } from "@/lib/logger";
 interface DebugPanelProps {
   entries: LogEntry[];
   onClear: () => void;
-  resyAuth: { authenticated: boolean; firstName?: string; lastName?: string; authToken?: string } | null;
+  resyConnected: boolean;
+  resyName: string;
   profile: string | null;
   partySize: number;
   monitoredCount: number;
@@ -21,7 +22,7 @@ interface DebugPanelProps {
 }
 
 const ALL_LEVELS: (LogLevel | "all")[] = ["all", "debug", "info", "warn", "error", "success"];
-const ALL_MODULES = ["all", "poll", "snipe", "auth", "book", "email", "ui"];
+const ALL_MODULES = ["all", "poll", "auth", "book", "ui"];
 
 const LEVEL_TEXT: Record<LogLevel, string> = {
   debug: "text-stone-400",
@@ -43,7 +44,8 @@ const LEVEL_PILL_ACTIVE: Record<LogLevel | "all", string> = {
 export default function DebugPanel({
   entries,
   onClear,
-  resyAuth,
+  resyConnected,
+  resyName,
   profile,
   partySize,
   monitoredCount,
@@ -78,8 +80,8 @@ export default function DebugPanel({
     ? new Date(lastPollTime).toLocaleTimeString("en-US", { hour12: false })
     : "never";
 
-  const authLine = resyAuth?.authenticated
-    ? `✓ Authenticated — ${[resyAuth.firstName, resyAuth.lastName].filter(Boolean).join(" ")}`
+  const authLine = resyConnected
+    ? `✓ Resy connected${resyName ? ` — ${resyName}` : ""}`
     : "✗ Not authenticated";
 
   const copyForClaude = () => {
@@ -115,7 +117,7 @@ export default function DebugPanel({
       "## Monitoring Status",
       `- Active: ${isPolling ? "YES — scanning" : pollCount > 0 ? "YES" : "IDLE"} — Poll #${pollCount}`,
       `- Last poll: ${lastPollStr}`,
-      `- WAF backoff: ${consecutiveFails}x consecutive failures`,
+      `- Polls where Resy could not be checked (consecutive): ${consecutiveFails}`,
       `- Restaurants monitored: ${monitoredCount} (${monitoredNames.slice(0, 8).join(", ")}${monitoredNames.length > 8 ? ` +${monitoredNames.length - 8} more` : ""})`,
       `- Auto-book (${autoBookNames.length}): ${autoBookNames.join(", ") || "(none)"}`,
       "",
@@ -154,7 +156,7 @@ export default function DebugPanel({
         </div>
         <div>
           <span className="text-stone-500">Auth: </span>
-          <span className={resyAuth?.authenticated ? "text-emerald-400" : "text-red-400"}>{authLine}</span>
+          <span className={resyConnected ? "text-emerald-400" : "text-red-400"}>{authLine}</span>
         </div>
         <div>
           <span className="text-stone-500">Profile: </span>
@@ -176,7 +178,7 @@ export default function DebugPanel({
           <span className="text-stone-500">Restaurants: </span>
           <span className="text-stone-200">{monitoredCount} monitored</span>
           {consecutiveFails > 0 && (
-            <span className="text-amber-400"> | WAF backoff {consecutiveFails}x</span>
+            <span className="text-amber-400"> | {consecutiveFails} failed poll(s) in a row</span>
           )}
         </div>
         {autoBookNames.length > 0 && (

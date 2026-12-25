@@ -1,7 +1,7 @@
 /**
  * Notification service for the Resy Reservation Monitor.
  *
- * Supports two free channels:
+ * Supports two free server-side channels (browser notifications are sent by the page itself):
  * 1. Webhook (Discord, Slack, or any URL that accepts POST JSON)
  * 2. ntfy.sh (free push notifications — no account needed)
  *
@@ -10,6 +10,64 @@
 
 import type { AvailabilitySlot } from "./resyApi";
 import type { MonitoredRestaurant } from "./resyMonitor";
+import { isSafeOutboundUrl } from "./appUrl";
+
+const NTFY_DEFAULT_SERVER = "https://ntfy.sh";
+const NTFY_TOPIC_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidNtfyTopic(topic: unknown): topic is string {
+  return typeof topic === "string" && NTFY_TOPIC_RE.test(topic);
+}
+
+/**
+ * Keep only well-formed, safe notification settings from untrusted input.
+ * Anything else (bad topic, non-https or private-network URL) is dropped.
+ */
+export function sanitizeNotificationConfig(input: unknown): NotificationConfig {
+  const out: NotificationConfig = {};
+  if (!input || typeof input !== "object") return out;
+  const cfg = input as NotificationConfig;
+  if (cfg.ntfy?.enabled && isValidNtfyTopic(cfg.ntfy.topic)) {
+    const server = cfg.ntfy.server && isSafeOutboundUrl(cfg.ntfy.server) ? cfg.ntfy.server.replace(/\/+$/, "") : undefined;
+    out.ntfy = { enabled: true, topic: cfg.ntfy.topic, ...(server ? { server } : {}) };
+  }
+  if (cfg.webhook?.enabled && isSafeOutboundUrl(cfg.webhook.url)) {
+    const type = cfg.webhook.type === "slack" || cfg.webhook.type === "generic" ? cfg.webhook.type : "discord";
+    out.webhook = { enabled: true, url: cfg.webhook.url, type };
+  }
+  return out;
+}
+
+/** Send one plain push message via ntfy. Returns false on any failure. */
+export async function sendNtfyMessage(
+  ntfy: { topic: string; server?: string },
+  message: { title: string; body: string; priority?: "urgent" | "high" | "default" | "low"; tags?: string; click?: string },
+): Promise<boolean> {
+  if (!isValidNtfyTopic(ntfy.topic)) return false;
+  const server = ntfy.server && isSafeOutboundUrl(ntfy.server) ? ntfy.server.replace(/\/+$/, "") : NTFY_DEFAULT_SERVER;
+  try {
+    const res = await fetch(`${server}/${ntfy.topic}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        // ntfy header values must be latin-1; keep titles ASCII.
+        Title: message.title.replace(/[^\x20-\x7e]/g, "").slice(0, 120),
+        Priority: message.priority ?? "default",
+        ...(message.tags ? { Tags: message.tags } : {}),
+        ...(message.click ? { Click: message.click } : {}),
+      },
+      body: message.body,
+    });
+    if (!res.ok) {
+      console.error(`[Notify] ntfy failed: ${res.status}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error("[Notify] ntfy error:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 
@@ -153,9 +211,15 @@ async function sendWebhook(
       };
   }
 
+  if (!isSafeOutboundUrl(config.url)) {
+    console.error("[Notify] Webhook URL rejected (must be public https)");
+    return false;
+  }
+
   try {
     const res = await fetch(config.url, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
@@ -176,33 +240,15 @@ async function sendNtfy(
   config: NonNullable<NotificationConfig["ntfy"]>,
   alerts: SlotAlert[],
 ): Promise<boolean> {
-  const server = config.server || "https://ntfy.sh";
   const totalNew = alerts.reduce((sum, a) => sum + a.newSlots.length, 0);
-
   const firstSlot = alerts[0]?.newSlots[0];
-  const clickUrl = firstSlot?.resyUrl || "https://resy.com";
-
-  try {
-    const res = await fetch(`${server}/${config.topic}`, {
-      method: "POST",
-      headers: {
-        Title: `${totalNew} New Resy Slot${totalNew !== 1 ? "s" : ""}`,
-        Priority: totalNew >= 3 ? "high" : "default",
-        Tags: "fork_and_knife,sparkles",
-        Click: clickUrl,
-      },
-      body: formatShort(alerts),
-    });
-    if (!res.ok) {
-      console.error(`[Notify] ntfy failed: ${res.status}`);
-      return false;
-    }
-    console.log(`[Notify] ntfy push sent to ${config.topic}`);
-    return true;
-  } catch (err) {
-    console.error("[Notify] ntfy error:", err);
-    return false;
-  }
+  return sendNtfyMessage(config, {
+    title: `${totalNew} new Resy slot${totalNew !== 1 ? "s" : ""}`,
+    body: formatShort(alerts),
+    priority: totalNew >= 3 ? "high" : "default",
+    tags: "fork_and_knife,sparkles",
+    click: firstSlot?.resyUrl || "https://resy.com",
+  });
 }
 
 // ─── Public API ──────────────────────────────────────────────────────────────
@@ -214,7 +260,6 @@ async function sendNtfy(
 export async function sendNotifications(
   config: NotificationConfig,
   alerts: SlotAlert[],
-  baseUrl: string,
 ): Promise<{ sent: string[]; failed: string[] }> {
   const activeAlerts = alerts.filter((a) => a.newSlots.length > 0);
   if (activeAlerts.length === 0) {

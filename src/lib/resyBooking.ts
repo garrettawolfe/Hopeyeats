@@ -6,9 +6,14 @@
  * 2. Find slot via /4/find (already in resyApi.ts)
  * 3. Get booking token via POST /3/details
  * 4. Book via POST /3/book
+ *
+ * Nothing in this module remembers "the current user": every function takes the
+ * caller's own Resy token.
  */
 
+import { createHash } from "node:crypto";
 import { getCookieHeader, warmUpImperva } from "@/lib/resyApi";
+import { nyDateString } from "@/lib/nyTime";
 
 const RESY_API_BASE = "https://api.resy.com";
 const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
@@ -25,6 +30,12 @@ export interface ResyAuthTokens {
 
 export interface BookingResult {
   success: boolean;
+  /**
+   * true when the request may have reached Resy but we got no usable answer
+   * (timeout, network error, 5xx). The table MAY be booked. Callers must check
+   * the account's reservations before trying another slot.
+   */
+  uncertain?: boolean;
   reservationId?: string;
   resyToken?: string;
   error?: string;
@@ -44,27 +55,31 @@ export interface SlotDetailsError {
   error: string;
 }
 
-// ─── In-Memory Auth Cache ───────────────────────────────────────────────────
+// ─── Token Validation ───────────────────────────────────────────────────────
+// There is deliberately NO module-level "current user". Each request carries its
+// own Resy token; nothing here may fall back to another caller's credentials.
 
-let cachedAuth: ResyAuthTokens | null = null;
-
-export function getCachedAuth(): ResyAuthTokens | null {
-  return cachedAuth;
+function tokenKey(authToken: string): string {
+  return createHash("sha256").update(authToken).digest("hex").slice(0, 24);
 }
 
-export function clearCachedAuth(): void {
-  cachedAuth = null;
+/** Small bounded per-token cache helper (token hash → value with expiry). */
+function boundedSet<T>(map: Map<string, T>, key: string, value: T, max = 50): void {
+  if (map.size >= max && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
 }
 
 /**
- * Set auth from a raw token (obtained from Resy website DevTools).
- * Validates the token by fetching user info from Resy.
+ * Validate a Resy auth token by fetching the user it belongs to.
+ * Returns that user's details; never stores them globally.
  */
-export async function setAuthFromToken(
+export async function validateResyToken(
   authToken: string,
-): Promise<ResyAuthTokens | { error: string }> {
+): Promise<ResyAuthTokens | { error: string; /** true only when Resy itself said the token is bad */ invalid: boolean }> {
   try {
-    // Validate the token by fetching user info
     const response = await fetch(`${RESY_API_BASE}/2/user`, {
       method: "GET",
       headers: {
@@ -78,9 +93,16 @@ export async function setAuthFromToken(
     });
 
     if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      console.error(`[ResyAuth] Token validation failed: ${response.status} — ${text}`);
-      return { error: `Invalid token — Resy returned ${response.status}` };
+      console.error(`[ResyAuth] Token validation failed: ${response.status}`);
+      // 401 / 419 mean the token is expired or wrong. Anything else (403 from the
+      // WAF, 5xx) says nothing about the token and must not be treated as "invalid".
+      const invalid = response.status === 401 || response.status === 419;
+      return {
+        invalid,
+        error: invalid
+          ? `Resy says this login is expired or invalid (HTTP ${response.status})`
+          : `Resy could not be reached to check the login (HTTP ${response.status})`,
+      };
     }
 
     const data = await response.json();
@@ -95,12 +117,13 @@ export async function setAuthFromToken(
       email: data.em_address ?? data.bio?.em_address ?? "",
     };
 
-    cachedAuth = result;
-    console.log(`[ResyAuth] Token auth as ${result.firstName} ${result.lastName}`);
+    if (result.paymentMethodId != null) {
+      boundedSet(paymentMethodCache, tokenKey(authToken), result.paymentMethodId);
+    }
     return result;
   } catch (err) {
-    console.error("[ResyAuth] Token validation error:", err);
-    return { error: err instanceof Error ? err.message : "Token validation failed" };
+    console.error("[ResyAuth] Token validation error:", err instanceof Error ? err.message : err);
+    return { invalid: false, error: err instanceof Error ? err.message : "Token validation failed" };
   }
 }
 
@@ -223,9 +246,8 @@ export async function resyLogin(
     }
 
     if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      console.error(`[ResyAuth] Login failed: ${response.status} — ${text}`);
-      return { error: `Resy returned ${response.status}: ${text.slice(0, 200)}` };
+      console.error(`[ResyAuth] Login failed: ${response.status}`);
+      return { error: `Resy returned ${response.status}` };
     }
 
     const data = await response.json();
@@ -253,8 +275,9 @@ export async function resyLogin(
       email: data.em_address ?? data.email ?? email,
     };
 
-    cachedAuth = result;
-    console.log(`[ResyAuth] Logged in as ${result.firstName} ${result.lastName}`);
+    if (result.paymentMethodId != null) {
+      boundedSet(paymentMethodCache, tokenKey(authToken), result.paymentMethodId);
+    }
     return result;
   } catch (err) {
     console.error("[ResyAuth] Login error:", err);
@@ -285,6 +308,7 @@ export async function getSlotDetails(
 
     const response = await fetch(`${RESY_API_BASE}/3/details`, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers,
       body: JSON.stringify({
         config_id: configId,
@@ -334,45 +358,6 @@ export async function getSlotDetails(
   }
 }
 
-/**
- * #6: Fetch slot details in parallel for multiple slots.
- * Returns first successful result, or all errors if none succeed.
- * This avoids sequential /3/details calls when auto-booking.
- */
-export async function getSlotDetailsParallel(
-  authToken: string,
-  slots: Array<{ configToken: string; date: string; time: string }>,
-  partySize: number,
-): Promise<{ slot: typeof slots[0]; details: SlotDetails } | { errors: string[] }> {
-  const batchStart = Date.now();
-  console.log(`[ResyBook] #6 Parallel details fetch: ${slots.length} slots`);
-
-  // Fetch all details in parallel
-  const results = await Promise.all(
-    slots.map(async (slot) => {
-      const details = await getSlotDetails(authToken, slot.configToken, slot.date, partySize);
-      return { slot, details };
-    }),
-  );
-
-  const batchMs = Date.now() - batchStart;
-
-  // Return first success
-  for (const { slot, details } of results) {
-    if (!("error" in details)) {
-      console.log(`[ResyBook] #6 Parallel: found bookable slot ${slot.date} ${slot.time} in ${batchMs}ms (${slots.length} fetched)`);
-      return { slot, details };
-    }
-  }
-
-  // All failed
-  const errors = results.map(({ slot, details }) =>
-    `${slot.date} ${slot.time}: ${"error" in details ? details.error : "unknown"}`
-  );
-  console.log(`[ResyBook] #6 Parallel: all ${slots.length} failed in ${batchMs}ms`);
-  return { errors };
-}
-
 // ─── Step 3: Book the Reservation ───────────────────────────────────────────
 
 /**
@@ -392,6 +377,7 @@ export async function bookReservation(
 
     const response = await fetch(`${RESY_API_BASE}/3/book`, {
       method: "POST",
+      signal: AbortSignal.timeout(20_000),
       headers: buildAuthHeaders(authToken, true),
       body: body.toString(),
     });
@@ -412,10 +398,18 @@ export async function bookReservation(
         : `HTTP ${response.status}${codeTag}`;
       const detail = resyMsg || text.slice(0, 150);
       console.error(`[ResyBook] Booking failed: ${response.status}${codeTag} — ${detail}`);
-      return { success: false, error: `${statusLabel}${resyMsg ? `: ${resyMsg}` : ""}`.trim() };
+      return {
+        success: false,
+        error: `${statusLabel}${resyMsg ? `: ${resyMsg}` : ""}`.trim(),
+        // A 5xx from /3/book does not tell us whether the booking was recorded.
+        ...(response.status >= 500 ? { uncertain: true } : {}),
+      };
     }
 
-    const data = await response.json();
+    const data = await response.json().catch(() => null);
+    if (!data || (data.reservation_id == null && !data.resy_token)) {
+      return { success: false, uncertain: true, error: "Resy returned 2xx without a reservation id" };
+    }
 
     return {
       success: true,
@@ -423,9 +417,11 @@ export async function bookReservation(
       resyToken: data.resy_token,
     };
   } catch (err) {
-    console.error("[ResyBook] Booking error:", err);
+    // The request may or may not have been processed by Resy.
+    console.error("[ResyBook] Booking error:", err instanceof Error ? err.message : err);
     return {
       success: false,
+      uncertain: true,
       error: err instanceof Error ? err.message : "Unknown booking error",
     };
   }
@@ -442,25 +438,54 @@ export interface ExistingReservation {
   partySize: number;
 }
 
-/** Cache of existing reservations, refreshed periodically. */
-let existingReservations: ExistingReservation[] = [];
-let lastReservationFetch = 0;
+/** Per-token cache of existing reservations (token hash → entry). */
+const reservationCache = new Map<string, { reservations: ExistingReservation[]; fetchedAt: number }>();
 const RESERVATION_CACHE_MS = 5 * 60 * 1000; // 5 minutes
 
-/** Invalidate the reservation cache — call after a successful booking. */
-export function invalidateReservationCache(): void {
-  lastReservationFetch = 0;
+/** Invalidate one account's reservation cache — call after a successful booking. */
+export function invalidateReservationCache(authToken: string): void {
+  reservationCache.delete(tokenKey(authToken));
+}
+
+export interface ReservationLookup {
+  reservations: ExistingReservation[];
+  /** false when Resy could not be reached and there is no cached copy either */
+  known: boolean;
+}
+
+/** Parse Resy's /3/user/reservations payload (shape varies by API version). */
+export function parseReservations(data: unknown): ExistingReservation[] {
+  const reservations: ExistingReservation[] = [];
+  const items: Array<Record<string, any>> = Array.isArray(data) // eslint-disable-line @typescript-eslint/no-explicit-any
+    ? data
+    : ((data as { reservations?: unknown[] } | null)?.reservations as Array<Record<string, any>> | undefined) ?? []; // eslint-disable-line @typescript-eslint/no-explicit-any
+  for (const item of items) {
+    const dateTime = item.when ?? item.day ?? "";
+    const [datePart, timePart] = typeof dateTime === "string" && dateTime.includes(" ")
+      ? dateTime.split(" ")
+      : [item.day ?? dateTime, item.time_slot ?? ""];
+
+    reservations.push({
+      reservationId: String(item.reservation_id ?? item.resy_token ?? ""),
+      venue: item.venue?.name ?? "",
+      venueId: item.venue?.id?.resy ?? item.venue?.id ?? item.venue_id ?? 0,
+      date: datePart,
+      time: timePart ? String(timePart).substring(0, 5) : "",
+      partySize: item.num_seats ?? 2,
+    });
+  }
+  return reservations;
 }
 
 /**
- * Fetch the user's upcoming reservations from Resy.
+ * Fetch the account's upcoming reservations from Resy, reporting whether the
+ * answer is actually known. Callers that book unattended must look at `known`.
  */
-export async function fetchExistingReservations(
-  authToken: string,
-): Promise<ExistingReservation[]> {
-  // Use cache if fresh
-  if (Date.now() - lastReservationFetch < RESERVATION_CACHE_MS && existingReservations.length > 0) {
-    return existingReservations;
+export async function lookupExistingReservations(authToken: string): Promise<ReservationLookup> {
+  const key = tokenKey(authToken);
+  const cached = reservationCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < RESERVATION_CACHE_MS) {
+    return { reservations: cached.reservations, known: true };
   }
 
   try {
@@ -478,40 +503,24 @@ export async function fetchExistingReservations(
 
     if (!response.ok) {
       console.error(`[ResyBook] Failed to fetch reservations: ${response.status}`);
-      return existingReservations; // Return stale cache on error
+      return { reservations: cached?.reservations ?? [], known: !!cached };
     }
 
-    const data = await response.json();
-    const reservations: ExistingReservation[] = [];
-
-    // Parse reservations from response (could be array or nested)
-    const items = Array.isArray(data) ? data : data.reservations ?? [];
-    for (const item of items) {
-      const dateTime = item.when ?? item.day ?? "";
-      const [datePart, timePart] = typeof dateTime === "string" && dateTime.includes(" ")
-        ? dateTime.split(" ")
-        : [item.day ?? dateTime, item.time_slot ?? ""];
-
-      reservations.push({
-        reservationId: String(item.reservation_id ?? item.resy_token ?? ""),
-        venue: item.venue?.name ?? "",
-        venueId: item.venue?.id?.resy ?? item.venue_id ?? 0,
-        date: datePart,
-        time: timePart ? timePart.substring(0, 5) : "",
-        partySize: item.num_seats ?? 2,
-      });
-    }
-
-    existingReservations = reservations;
-    lastReservationFetch = Date.now();
-    // Log parsed reservations for debugging conflict checks
-    const upcoming = reservations.filter(r => r.date >= new Date().toISOString().split("T")[0]);
-    console.log(`[ResyBook] Fetched ${reservations.length} existing reservations (${upcoming.length} upcoming): ${upcoming.map(r => `${r.venue} ${r.date} ${r.time}`).join(", ")}`);
-    return reservations;
+    const reservations = parseReservations(await response.json());
+    boundedSet(reservationCache, key, { reservations, fetchedAt: Date.now() });
+    const today = nyDateString();
+    const upcoming = reservations.filter(r => r.date >= today);
+    console.log(`[ResyBook] Fetched ${reservations.length} existing reservations (${upcoming.length} upcoming)`);
+    return { reservations, known: true };
   } catch (err) {
-    console.error("[ResyBook] Error fetching reservations:", err);
-    return existingReservations;
+    console.error("[ResyBook] Error fetching reservations:", err instanceof Error ? err.message : err);
+    return { reservations: cached?.reservations ?? [], known: !!cached };
   }
+}
+
+/** Convenience wrapper for interactive flows that tolerate an unknown answer. */
+export async function fetchExistingReservations(authToken: string): Promise<ExistingReservation[]> {
+  return (await lookupExistingReservations(authToken)).reservations;
 }
 
 /**
@@ -520,7 +529,7 @@ export async function fetchExistingReservations(
  * - Lunch: 11:00–15:59
  * - Dinner: 16:00+
  */
-function getMealPeriod(time: string): "breakfast" | "lunch" | "dinner" {
+export function getMealPeriod(time: string): "breakfast" | "lunch" | "dinner" {
   const [h] = time.split(":").map(Number);
   if (h < 11) return "breakfast";
   if (h < 16) return "lunch";
@@ -528,202 +537,46 @@ function getMealPeriod(time: string): "breakfast" | "lunch" | "dinner" {
 }
 
 /**
- * Check if a proposed booking conflicts with an existing reservation.
+ * Find an existing reservation that conflicts with a proposed booking.
  * A conflict is: same date AND same meal period (breakfast/lunch/dinner).
  */
+export function findMealConflict(
+  existing: ExistingReservation[],
+  date: string,
+  time: string,
+): ExistingReservation | null {
+  if (!time) return null;
+  const proposedMeal = getMealPeriod(time);
+  for (const res of existing) {
+    if (res.date !== date || !res.time) continue;
+    if (getMealPeriod(res.time) === proposedMeal) return res;
+  }
+  return null;
+}
+
 export function hasTimeConflict(
   existing: ExistingReservation[],
   date: string,
   time: string,
 ): boolean {
-  if (!time) return false;
-
-  const proposedMeal = getMealPeriod(time);
-  const sameDateRes = existing.filter(r => r.date === date);
-  if (sameDateRes.length > 0) {
-    console.log(`[ResyBook] Conflict check: proposed ${date} ${time} (${proposedMeal}) vs ${sameDateRes.length} existing on same date: ${sameDateRes.map(r => `${r.venue} ${r.time}`).join(", ")}`);
-  }
-
-  for (const res of existing) {
-    if (res.date !== date) continue;
-    if (!res.time) continue;
-
-    const existingMeal = getMealPeriod(res.time);
-
-    if (proposedMeal === existingMeal) {
-      console.log(
-        `[ResyBook] Meal conflict: existing ${res.venue} ${existingMeal} at ${res.time} on ${res.date} vs proposed ${proposedMeal} at ${time} on ${date}`,
-      );
-      return true;
-    }
-  }
-
-  return false;
-}
-
-export function getExistingReservations(): ExistingReservation[] {
-  return existingReservations;
+  return findMealConflict(existing, date, time) !== null;
 }
 
 // ─── Payment Method Pre-Caching ────────────────────────────────────────────
 
-let cachedPaymentMethodId: number | null = null;
+/** token hash → payment method id. Never shared between accounts. */
+const paymentMethodCache = new Map<string, number>();
 
 export async function prefetchPaymentMethod(authToken: string): Promise<number | null> {
-  if (cachedPaymentMethodId) return cachedPaymentMethodId;
-
-  try {
-    const response = await fetch(`${RESY_API_BASE}/2/user`, {
-      method: "GET",
-      headers: {
-        Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
-        "X-Resy-Auth-Token": authToken,
-        "X-Resy-Universal-Auth": authToken,
-        Accept: "application/json",
-      },
-    });
-    if (!response.ok) return null;
-    const data = await response.json();
-    cachedPaymentMethodId = data.payment_method_id ?? data.payment_methods?.[0]?.id ?? null;
-    return cachedPaymentMethodId;
-  } catch {
-    return null;
-  }
+  const cached = paymentMethodCache.get(tokenKey(authToken));
+  if (cached != null) return cached;
+  const validated = await validateResyToken(authToken);
+  if ("error" in validated) return null;
+  return validated.paymentMethodId;
 }
 
-// ─── Connection Warmup ─────────────────────────────────────────────────────
-
-export async function warmupConnection(authToken: string): Promise<void> {
-  try {
-    await fetch(`${RESY_API_BASE}/2/user`, {
-      method: "GET",
-      headers: {
-        Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
-        "X-Resy-Auth-Token": authToken,
-        Accept: "application/json",
-      },
-    });
-  } catch {
-    // Warmup failure is non-fatal
-  }
-}
-
-// ─── Full Auto-Book Flow ────────────────────────────────────────────────────
-
-/**
- * Complete auto-book: check conflicts → get details → book → return result.
- * Requires an authenticated session (call resyLogin first).
- */
-export async function autoBook(
-  authToken: string,
-  paymentMethodId: number,
-  configToken: string,
-  date: string,
-  partySize: number,
-  restaurantName: string,
-  time: string,
-): Promise<BookingResult> {
-  // Step 0: Check for conflicts with existing reservations
-  const existing = await fetchExistingReservations(authToken);
-  if (hasTimeConflict(existing, date, time)) {
-    return {
-      success: false,
-      error: `Skipped — you already have a reservation near ${time} on ${date}`,
-      restaurantName,
-      date,
-      time,
-      partySize,
-    };
-  }
-
-  // Step 1: Get booking token
-  const details = await getSlotDetails(authToken, configToken, date, partySize);
-  if ("error" in details) {
-    return {
-      success: false,
-      error: `Booking details failed: ${details.error}`,
-      restaurantName,
-      date,
-      time,
-      partySize,
-    };
-  }
-
-  // Step 2: Book it
-  const result = await bookReservation(
-    authToken,
-    details.bookToken,
-    paymentMethodId,
-  );
-
-  // Step 3: Refresh reservation cache after booking
-  if (result.success) {
-    lastReservationFetch = 0; // Force refresh on next check
-  }
-
-  return {
-    ...result,
-    restaurantName,
-    date,
-    time,
-    partySize,
-  };
-}
-
-// ─── Slot Pool with Retry Logic ────────────────────────────────────────────
-
-/**
- * Try booking from a pool of slots with retry logic.
- * Iterates through slots in sequence, retrying with delays up to maxRetries times.
- */
-export async function autoBookWithRetry(
-  authToken: string,
-  paymentMethodId: number,
-  slots: Array<{ configToken: string; date: string; time: string }>,
-  partySize: number,
-  restaurantName: string,
-  maxRetries: number = 5,
-  retryDelayMs: number = 500,
-): Promise<BookingResult> {
-  const existing = await fetchExistingReservations(authToken);
-  const failedTokens = new Set<string>();
-  const errors: string[] = [];
-
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    for (const slot of slots) {
-      if (failedTokens.has(slot.configToken)) continue;
-      if (hasTimeConflict(existing, slot.date, slot.time)) {
-        errors.push(`${slot.date} ${slot.time}: time conflict with existing reservation`);
-        failedTokens.add(slot.configToken);
-        continue;
-      }
-
-      const details = await getSlotDetails(authToken, slot.configToken, slot.date, partySize);
-      if ("error" in details) {
-        errors.push(`${slot.date} ${slot.time}: ${details.error}`);
-        failedTokens.add(slot.configToken);
-        continue;
-      }
-
-      const result = await bookReservation(authToken, details.bookToken, paymentMethodId);
-      if (result.success) {
-        lastReservationFetch = 0;
-        return { ...result, restaurantName, date: slot.date, time: slot.time, partySize };
-      }
-
-      errors.push(`${slot.date} ${slot.time}: ${result.error ?? "booking failed"}`);
-      failedTokens.add(slot.configToken);
-    }
-
-    if (attempt < maxRetries - 1) {
-      await new Promise(r => setTimeout(r, retryDelayMs));
-    }
-  }
-
-  return {
-    success: false,
-    error: `Failed after ${maxRetries} attempts across ${slots.length} slots. Last errors: ${errors.slice(-3).join(" | ")}`,
-    restaurantName,
-    partySize,
-  };
+/** Test helper: drop all per-token caches. */
+export function _resetResyCaches(): void {
+  paymentMethodCache.clear();
+  reservationCache.clear();
 }

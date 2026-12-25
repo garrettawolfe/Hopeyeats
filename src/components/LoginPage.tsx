@@ -4,14 +4,17 @@ import { useState } from "react";
 
 interface Props {
   onLogin: (username: string) => void;
+  /** Set when the server cannot accept logins at all (e.g. APP_PASSWORD missing). */
+  serverError?: string;
 }
 
-export default function LoginPage({ onLogin }: Props) {
+export default function LoginPage({ onLogin, serverError }: Props) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
@@ -20,88 +23,100 @@ export default function LoginPage({ onLogin }: Props) {
       setError("Please enter your first name.");
       return;
     }
-
-    if (password !== "garrettisthebest") {
-      setError("Incorrect password. Please try again.");
+    if (!password) {
+      setError("Please enter the password.");
       return;
     }
 
-    onLogin(name);
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/session", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, password }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { authenticated?: boolean; user?: string; error?: string };
+      if (res.ok && data.authenticated && data.user) {
+        onLogin(data.user);
+      } else {
+        setError(data.error ?? "Sign-in failed. Please try again.");
+      }
+    } catch {
+      setError("Could not reach the server. Check your connection.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
+  const message = error ?? serverError ?? null;
+
   return (
-    <div className="min-h-screen bg-cream flex items-center justify-center p-4">
+    <main className="min-h-screen bg-cream flex items-center justify-center p-4">
       <div className="w-full max-w-sm">
-        {/* Header */}
         <div className="text-center mb-8">
-          <h1 className="font-serif text-4xl text-charcoal tracking-tight">
-            WolfePack Eats
-          </h1>
-          <p className="text-stone-400 text-sm mt-1">
-            Restaurant Reservation Monitor
-          </p>
+          <h1 className="font-serif text-4xl text-charcoal tracking-tight">WolfePack Eats</h1>
+          <p className="text-stone-500 text-sm mt-1">Restaurant Reservation Monitor</p>
         </div>
 
-        {/* Login card */}
         <form
           onSubmit={handleSubmit}
+          noValidate
           className="bg-white rounded-2xl shadow-lg border border-stone-200 p-6 space-y-5"
         >
-          {/* Username */}
           <div>
-            <label
-              htmlFor="username"
-              className="text-xs font-semibold text-charcoal uppercase tracking-wider block mb-2"
-            >
+            <label htmlFor="username" className="text-xs font-semibold text-charcoal uppercase tracking-wider block mb-2">
               First Name
             </label>
             <input
               id="username"
+              name="username"
               type="text"
+              autoComplete="username"
+              autoCapitalize="words"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="Enter your first name"
-              autoFocus
-              className="w-full px-4 py-3 border border-stone-200 rounded-xl text-sm text-charcoal placeholder:text-stone-300 focus:outline-none focus:ring-2 focus:ring-gold/50 focus:border-gold/30 transition-shadow"
+              className="w-full px-4 py-3 border border-stone-300 rounded-xl text-base sm:text-sm text-charcoal placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-gold/60 focus:border-gold/40"
             />
           </div>
 
-          {/* Password */}
           <div>
-            <label
-              htmlFor="password"
-              className="text-xs font-semibold text-charcoal uppercase tracking-wider block mb-2"
-            >
+            <label htmlFor="password" className="text-xs font-semibold text-charcoal uppercase tracking-wider block mb-2">
               Password
             </label>
             <input
               id="password"
+              name="password"
               type="password"
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
-              className="w-full px-4 py-3 border border-stone-200 rounded-xl text-sm text-charcoal placeholder:text-stone-300 focus:outline-none focus:ring-2 focus:ring-gold/50 focus:border-gold/30 transition-shadow"
+              aria-describedby={message ? "login-error" : undefined}
+              className="w-full px-4 py-3 border border-stone-300 rounded-xl text-base sm:text-sm text-charcoal placeholder:text-stone-400 focus:outline-none focus:ring-2 focus:ring-gold/60 focus:border-gold/40"
             />
           </div>
 
-          {/* Error */}
-          {error && (
-            <p className="text-xs text-red-500 text-center">{error}</p>
+          {message && (
+            <p id="login-error" role="alert" className="text-sm text-red-600 text-center">
+              {message}
+            </p>
           )}
 
-          {/* Submit */}
           <button
             type="submit"
-            className="w-full py-3 bg-charcoal text-white rounded-xl text-sm font-semibold hover:bg-charcoal/90 transition-colors"
+            disabled={submitting}
+            className="w-full py-3 bg-charcoal text-white rounded-xl text-sm font-semibold hover:bg-charcoal/90 transition-colors disabled:opacity-60 focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-charcoal"
           >
-            Sign In
+            {submitting ? "Signing in…" : "Sign In"}
           </button>
 
-          <p className="text-[11px] text-stone-400 text-center leading-relaxed">
-            You can configure your Resy token after signing in via Settings.
+          <p className="text-xs text-stone-500 text-center leading-relaxed">
+            Your name picks your settings profile on this device. Connect your Resy account after signing in via Settings.
           </p>
         </form>
       </div>
-    </div>
+    </main>
   );
 }

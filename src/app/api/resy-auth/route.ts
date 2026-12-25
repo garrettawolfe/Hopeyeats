@@ -1,62 +1,62 @@
 import { NextResponse } from "next/server";
-import { resyLogin, setAuthFromToken, getCachedAuth, clearCachedAuth } from "@/lib/resyBooking";
+import { requireSession } from "@/lib/auth";
+import { resyLogin, validateResyToken } from "@/lib/resyBooking";
 
 /**
  * POST /api/resy-auth
- * Login to Resy with email/password OR with a raw auth token.
+ * Validate a Resy auth token, or exchange a Resy email + password for one.
  *
- * Body: { email, password }           — email/password login
- * Body: { authToken }                 — direct token auth (from Resy DevTools)
- * Body: { action: "logout" }          — clear auth
+ * Body: { authToken }          — validate a token copied from resy.com
+ * Body: { email, password }    — log in (Resy often refuses automated logins)
+ *
+ * The server keeps nothing: the browser stores the token and sends it with each
+ * request that needs it. Signing out of Resy is therefore purely client-side.
  */
 export async function POST(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+
   try {
-    const { email, password, authToken, action } = await request.json();
+    const { email, password, authToken } = (await request.json()) as {
+      email?: string;
+      password?: string;
+      authToken?: string;
+    };
 
-    if (action === "logout") {
-      clearCachedAuth();
-      return NextResponse.json({ authenticated: false });
-    }
-
-    // Option 1: Direct token auth (preferred — bypasses Resy's login bot protection)
-    if (authToken) {
-      console.log("[Auth] Validating token...");
-      const result = await setAuthFromToken(authToken);
-
+    if (typeof authToken === "string" && authToken.trim()) {
+      const result = await validateResyToken(authToken.trim());
       if ("error" in result) {
-        return NextResponse.json({ error: result.error }, { status: 401 });
+        // 401 = Resy rejected the token. 502 = we could not find out; the token may be fine.
+        return NextResponse.json(
+          { authenticated: false, invalid: result.invalid, error: result.error },
+          { status: result.invalid ? 401 : 502 },
+        );
       }
-
       return NextResponse.json({
         authenticated: true,
         firstName: result.firstName,
         lastName: result.lastName,
         email: result.email,
         hasPaymentMethod: result.paymentMethodId !== null,
-        authToken: authToken, // Return token so client can send it with polls
+        paymentMethodId: result.paymentMethodId,
+        authToken: authToken.trim(),
       });
     }
 
-    // Option 2: Email/password login (may fail — Resy blocks automated login)
     if (!email || !password) {
-      return NextResponse.json(
-        { error: "Email and password, or auth token required" },
-        { status: 400 },
-      );
+      return NextResponse.json({ authenticated: false, error: "Email and password, or auth token required" }, { status: 400 });
     }
 
-    console.log(`[Auth] Email login: ${email}`);
     const auth = await resyLogin(email, password);
     if (!auth) {
       return NextResponse.json(
-        { error: "Login failed — Resy did not return an auth token. Try using your auth token instead." },
+        { authenticated: false, error: "Login failed — Resy did not return an auth token. Use the auth token method instead." },
         { status: 401 },
       );
     }
-
     if ("error" in auth) {
       return NextResponse.json(
-        { error: auth.error + " — Try using your auth token instead." },
+        { authenticated: false, error: `${auth.error} — Resy often blocks automated logins; use the auth token method instead.` },
         { status: 401 },
       );
     }
@@ -67,32 +67,11 @@ export async function POST(request: Request) {
       lastName: auth.lastName,
       email: auth.email,
       hasPaymentMethod: auth.paymentMethodId !== null,
+      paymentMethodId: auth.paymentMethodId,
       authToken: auth.authToken,
     });
   } catch (err) {
-    console.error("[Auth] Error:", err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Auth error" },
-      { status: 500 },
-    );
+    console.error("[Auth] Error:", err instanceof Error ? err.message : err);
+    return NextResponse.json({ authenticated: false, error: "Auth error" }, { status: 500 });
   }
-}
-
-/**
- * GET /api/resy-auth
- * Check current auth status.
- */
-export async function GET() {
-  const auth = getCachedAuth();
-  if (!auth) {
-    return NextResponse.json({ authenticated: false });
-  }
-
-  return NextResponse.json({
-    authenticated: true,
-    firstName: auth.firstName,
-    lastName: auth.lastName,
-    email: auth.email,
-    hasPaymentMethod: auth.paymentMethodId !== null,
-  });
 }

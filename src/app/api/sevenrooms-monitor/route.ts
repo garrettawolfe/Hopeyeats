@@ -1,114 +1,111 @@
 import { restaurants } from "@/data/restaurants";
+import { requireSession } from "@/lib/auth";
+import {
+  BROWSER_UA,
+  SEVENROOMS_MAX_DAYS_PER_REQUEST,
+  classifyHttpFailure,
+  parseSevenRoomsAvailability,
+  sevenRoomsRangeUrl,
+  summariseDateOutcomes,
+  type ExternalCheck,
+  type ExternalSlot,
+} from "@/lib/externalMonitor";
+import { addDays, nyDateString } from "@/lib/nyTime";
 
 export const maxDuration = 60;
 
-const UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const MAX_DAYS = 14;
+const REQUEST_TIMEOUT_MS = 8000;
 
-function delay(ms: number) {
-  return new Promise<void>((r) => setTimeout(r, ms));
-}
+type RangeOutcome = { ok: true; slots: ExternalSlot[] } | { ok: false; reason: "blocked" | "error" | "unknown_venue" };
 
-/** Fetch SevenRooms availability for a venue starting from start_date for num_days. */
-async function fetchSRAvailability(
-  venueId: string,
-  startDate: string,
-  numDays: number,
-  partySize: number,
-): Promise<Array<{ date: string; time: string; partySize: number }>> {
-  const url =
-    `https://www.sevenrooms.com/api-yoa/availability/range/get` +
-    `?venue=${venueId}&time_slot=19:00:00&party_size=${partySize}` +
-    `&start_date=${startDate}&num_days=${numDays}` +
-    `&channel=SEVENROOMS_SEARCH&selected_language_code=en`;
+async function fetchRange(venueSlug: string, startDate: string, numDays: number, partySize: number): Promise<RangeOutcome> {
   try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": UA,
-        Accept: "application/json",
-        Referer: "https://www.sevenrooms.com/",
-        "x-origin": "https://www.sevenrooms.com",
-      },
+    const res = await fetch(sevenRoomsRangeUrl(venueSlug, startDate, numDays, partySize), {
+      headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const availability: Array<{ date: string; timeslots?: Array<{ time: string }> }> =
-      data?.data?.availability ?? [];
-
-    const slots: Array<{ date: string; time: string; partySize: number }> = [];
-    for (const day of availability) {
-      if (!day.timeslots?.length) continue;
-      for (const ts of day.timeslots) {
-        // time is like "7:00 PM" or "19:00"
-        let time = ts.time ?? "";
-        // Normalize to HH:MM 24-hour
-        if (time.includes("AM") || time.includes("PM")) {
-          const [timePart, ampm] = time.split(" ");
-          const [hStr, mStr] = timePart.split(":");
-          let h = parseInt(hStr, 10);
-          if (ampm === "PM" && h !== 12) h += 12;
-          if (ampm === "AM" && h === 12) h = 0;
-          time = `${String(h).padStart(2, "0")}:${mStr}`;
-        }
-        slots.push({ date: day.date, time: time.slice(0, 5), partySize });
-      }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      if (res.status === 400 && /no venue/i.test(text)) return { ok: false, reason: "unknown_venue" };
+      return { ok: false, reason: classifyHttpFailure(res.status) };
     }
-    return slots;
+    const slots = parseSevenRoomsAvailability(await res.json().catch(() => null), partySize);
+    return slots ? { ok: true, slots } : { ok: false, reason: "error" };
   } catch {
-    return [];
+    return { ok: false, reason: "error" };
   }
 }
 
-export async function POST(request: Request) {
-  const body = await request.json().catch(() => ({}));
-  const {
-    restaurantIds,
-    partySize = 2,
-    daysAhead = 14,
-  } = body as {
-    restaurantIds?: string[];
-    partySize?: number;
-    daysAhead?: number;
-  };
+async function checkVenue(venueSlug: string, daysAhead: number, partySize: number): Promise<ExternalCheck> {
+  const today = nyDateString();
+  const outcomes: Array<{ ok: true; slots: ExternalSlot[] } | { ok: false; reason: "blocked" | "error" }> = [];
+  for (let offset = 0; offset < daysAhead; offset += SEVENROOMS_MAX_DAYS_PER_REQUEST) {
+    const numDays = Math.min(SEVENROOMS_MAX_DAYS_PER_REQUEST, daysAhead - offset);
+    const outcome = await fetchRange(venueSlug, addDays(today, offset), numDays, partySize);
+    if (!outcome.ok && outcome.reason === "unknown_venue") {
+      return { status: "unknown_venue", slots: [], message: "SevenRooms does not recognise this venue id." };
+    }
+    outcomes.push(outcome as (typeof outcomes)[number]);
+    // Stop at the first refusal rather than pushing on.
+    if (!outcome.ok && outcome.reason === "blocked") break;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return summariseDateOutcomes(outcomes);
+}
 
-  const srRestaurants = restaurants.filter(
-    (r) =>
-      r.reservationMethod === "sevenrooms" &&
-      r.sevenRoomsVenueId !== null &&
-      (!restaurantIds || restaurantIds.includes(r.id)),
+/**
+ * POST /api/sevenrooms-monitor
+ * Body: { restaurantIds?, partySize?, daysAhead? }
+ * Streams NDJSON `result` events, each with an explicit `status`.
+ */
+export async function POST(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+
+  const body = (await request.json().catch(() => ({}))) as { restaurantIds?: string[]; partySize?: number; daysAhead?: number };
+  const partySize = Number.isInteger(body.partySize) && body.partySize! >= 1 && body.partySize! <= 12 ? body.partySize! : 2;
+  const daysAhead = Number.isInteger(body.daysAhead) ? Math.min(Math.max(body.daysAhead!, 1), MAX_DAYS) : MAX_DAYS;
+
+  const targets = restaurants.filter(
+    (r) => r.reservationMethod === "sevenrooms" && (!body.restaurantIds || body.restaurantIds.includes(r.id)),
   );
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
-      const send = (obj: unknown) =>
-        controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
-
+      const send = (obj: unknown) => {
+        try {
+          controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+        } catch {
+          /* client went away */
+        }
+      };
       let totalFound = 0;
-      const today = new Date().toISOString().slice(0, 10);
-
-      for (let i = 0; i < srRestaurants.length; i++) {
-        const r = srRestaurants[i];
-        send({ type: "progress", restaurant: r.name, index: i, total: srRestaurants.length });
-
-        const slots = await fetchSRAvailability(
-          r.sevenRoomsVenueId!,
-          today,
-          daysAhead,
-          partySize,
-        );
-
-        totalFound += slots.length;
-        send({ type: "result", restaurantId: r.id, restaurantName: r.name, platform: "sevenrooms", slots });
-        await delay(300);
+      for (const r of targets) {
+        const check: ExternalCheck = r.sevenRoomsVenueId
+          ? await checkVenue(r.sevenRoomsVenueId, daysAhead, partySize)
+          : { status: "unknown_venue", slots: [], message: "No verified SevenRooms venue id for this restaurant." };
+        totalFound += check.slots.length;
+        send({
+          type: "result",
+          restaurantId: r.id,
+          restaurantName: r.name,
+          platform: "sevenrooms",
+          status: check.status,
+          ...(check.message ? { message: check.message } : {}),
+          slots: check.slots,
+          checkedAt: new Date().toISOString(),
+        });
       }
-
       send({ type: "done", totalFound });
-      controller.close();
+      try {
+        controller.close();
+      } catch {
+        /* already closed */
+      }
     },
   });
 
-  return new Response(stream, {
-    headers: { "Content-Type": "application/x-ndjson" },
-  });
+  return new Response(stream, { headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" } });
 }

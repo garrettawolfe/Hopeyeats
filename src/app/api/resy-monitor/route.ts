@@ -1,130 +1,204 @@
+import { createHash } from "node:crypto";
 import { restaurants } from "@/data/restaurants";
+import { requireSession } from "@/lib/auth";
+import { addDays, nyDateString } from "@/lib/nyTime";
 import {
   checkVenueAvailability,
+  fetchVenueCalendar,
   getForwardDates,
-  resolveVenueId,
+  getPollDiagnostics,
   getRateLimitStats,
+  hasValidCookies,
+  isQuietHours,
+  markPollSuccess,
   resetConsecutiveErrors,
   resetPollDiagnostics,
-  getPollDiagnostics,
-  isQuietHours,
-  getRecommendedInterval,
+  resolveVenueId,
   warmUpImperva,
-  hasValidCookies,
-  markPollSuccess,
+  type CheckFailure,
+  type VenueCheck,
 } from "@/lib/resyApi";
 import {
+  bookReservation,
+  getSlotDetails,
+  hasTimeConflict,
+  invalidateReservationCache,
+  lookupExistingReservations,
+  validateResyToken,
+} from "@/lib/resyBooking";
+import {
   createMonitorState,
-  updateSnapshot,
   formatPollSummary,
-  type MonitorState,
+  updateSnapshot,
   type MonitoredRestaurant,
   type MonitorPollResult,
+  type MonitorState,
   type SerializableSlotDiff,
 } from "@/lib/resyMonitor";
-import {
-  sendNotifications,
-  type NotificationConfig,
-} from "@/lib/notifications";
-import { getCachedAuth, setAuthFromToken, getSlotDetails, getSlotDetailsParallel, bookReservation, fetchExistingReservations, hasTimeConflict, invalidateReservationCache } from "@/lib/resyBooking";
+import { sanitizeNotificationConfig, sendNotifications, type NotificationConfig } from "@/lib/notifications";
+import { filterDatesByPreference, slotEligibleForAutoBook, slotMatchesFilters, type TimeFilters } from "@/lib/slotFilters";
 
 export const maxDuration = 120;
 
-let monitorState: MonitorState = createMonitorState();
-const venueIdCache = new Map<string, number>();
-const venueResolutionFailed = new Set<string>(); // IDs that returned no venue — skip on future polls
-let notificationConfig: NotificationConfig = {};
-// All restaurants polled every cycle (fast enough with 200-400ms gaps)
+// ─── Per-client state ────────────────────────────────────────────────────────
+// Each browser tab has its own diff state, so one device never "uses up" the
+// new-slot signal of another. Bounded and expired.
 
-/** Delay helper */
+const MAX_STATES = 40;
+const STATE_TTL_MS = 2 * 60 * 60 * 1000;
+const states = new Map<string, MonitorState>();
+
+function stateFor(key: string): MonitorState {
+  const now = Date.now();
+  for (const [k, s] of states) {
+    if (now - s.lastUsedAt > STATE_TTL_MS) states.delete(k);
+  }
+  let state = states.get(key);
+  if (!state) {
+    if (states.size >= MAX_STATES) {
+      const oldest = [...states.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt)[0];
+      if (oldest) states.delete(oldest[0]);
+    }
+    state = createMonitorState();
+    states.set(key, state);
+  }
+  state.lastUsedAt = now;
+  return state;
+}
+
+/** Venue ids resolved at runtime for restaurants whose id is not in the data file. */
+const venueIdCache = new Map<string, number>();
+const venueResolutionFailed = new Set<string>();
+
+/**
+ * Accounts with an auto-book pass in flight. Two tabs (or two devices) polling
+ * with the same Resy account must not both try to book the same new table.
+ */
+const autoBookInFlight = new Set<string>();
+
+/** Push-channel dedupe across tabs/devices: "<channel>|<slotId>" → sent at. */
+const pushSent = new Map<string, number>();
+const PUSH_DEDUPE_MS = 10 * 60 * 1000;
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const MAX_FIND_DATES_PER_VENUE = 4;
+const MAX_WINDOW_DAYS = 45;
+
+/**
+ * Check one restaurant: ask the calendar which days in the booking window have
+ * inventory, then fetch slots for the first few of those days. If the calendar
+ * cannot be read, fall back to looking at the nearest preferred days directly.
+ */
+async function checkRestaurant(
+  restaurant: MonitoredRestaurant,
+  partySize: number,
+  authToken: string | undefined,
+  filters: TimeFilters | undefined,
+  maxDates: number,
+): Promise<VenueCheck & { windowEnd?: string | null }> {
+  const today = nyDateString();
+  const windowDays = Math.min(Math.max(restaurant.advanceDays, 1), MAX_WINDOW_DAYS);
+  const calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, addDays(today, windowDays), partySize, authToken);
+
+  if (!calendar.ok) {
+    if (calendar.reason === "venue_not_found" || calendar.reason === "rate_limited" || calendar.reason === "blocked") {
+      return { slots: [], status: "failed", failure: calendar.reason, datesChecked: 0, datesFailed: 0 };
+    }
+    // Calendar had a transient error: look at the nearest preferred days directly.
+    const fallbackDates = filterDatesByPreference(getForwardDates(Math.min(windowDays + 1, 14)), filters).slice(0, maxDates);
+    const direct = await checkVenueAvailability(
+      restaurant.resyVenueId, restaurant.name, restaurant.resyUrl, fallbackDates, partySize, authToken, maxDates,
+    );
+    // The window was not fully covered, so a clean result is still only partial.
+    return { ...direct, status: direct.status === "ok" ? "partial" : direct.status, failure: direct.failure ?? "error" };
+  }
+
+  const wanted = filterDatesByPreference(calendar.availableDates, filters);
+  const toFetch = wanted.slice(0, maxDates);
+  if (toFetch.length === 0) {
+    // Whole window checked in one call; nothing bookable on the days the user wants.
+    return { slots: [], status: "ok", datesChecked: calendar.scheduledDates.length, datesFailed: 0, windowEnd: calendar.lastCalendarDay };
+  }
+  const detail = await checkVenueAvailability(
+    restaurant.resyVenueId, restaurant.name, restaurant.resyUrl, toFetch, partySize, authToken, maxDates,
+  );
+  const truncated = wanted.length > toFetch.length;
+  return {
+    ...detail,
+    status: detail.status === "ok" && truncated ? "partial" : detail.status,
+    datesChecked: calendar.scheduledDates.length,
+    windowEnd: calendar.lastCalendarDay,
+  };
 }
 
 /**
  * POST /api/resy-monitor
  *
- * Streams NDJSON: progress, result, activity, done events.
- * Restaurants within each batch are checked in PARALLEL for speed.
+ * Streams NDJSON: progress, result, activity, booking, done.
+ * Every `result` carries a `status` — "failed" means the restaurant could not
+ * be checked, which is different from "checked, nothing available".
  */
 export async function POST(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
+
+  let autoBookLock: string | null = null;
+  const releaseAutoBookLock = () => {
+    if (autoBookLock) autoBookInFlight.delete(autoBookLock);
+    autoBookLock = null;
+  };
+
   try {
-    const body = await request.json().catch(() => ({}));
-    const {
-      restaurantIds,
-      partySize = 2,
-      daysAhead,
-      reset = false,
-      resolveIds = false,
-      notifications,
-      authToken,
-      autoBookIds,
-      paymentMethodId,
-      timeFilters,
-      dateLimits,
-    } = body as {
+    const body = (await request.json().catch(() => ({}))) as {
+      clientId?: string;
       restaurantIds?: string[];
       partySize?: number;
-      daysAhead?: number;
       reset?: boolean;
-      resolveIds?: boolean;
       notifications?: NotificationConfig;
       authToken?: string;
       autoBookIds?: string[];
-      paymentMethodId?: number;
-      timeFilters?: { preferredDays?: string[]; dayTimeWindows?: Record<string, { start?: string; end?: string }>; blackoutDates?: Array<{ date: string }> };
+      timeFilters?: TimeFilters;
       dateLimits?: Record<string, number>;
     };
-
-    if (notifications) notificationConfig = notifications;
+    const { restaurantIds, reset = false, authToken, autoBookIds, timeFilters, dateLimits } = body;
+    const partySize = Number.isInteger(body.partySize) && body.partySize! >= 1 && body.partySize! <= 10 ? body.partySize! : 2;
+    const clientId = typeof body.clientId === "string" && /^[\w-]{1,64}$/.test(body.clientId) ? body.clientId : "default";
+    const stateKey = `${session.userKey}:${clientId}:${partySize}`;
+    const notificationConfig = sanitizeNotificationConfig(body.notifications);
 
     if (reset) {
-      monitorState = createMonitorState();
-      venueIdCache.clear();
+      states.delete(stateKey);
       return new Response(
         JSON.stringify({ type: "done", pollResult: { message: "Monitor state reset.", pollCount: 0 } }) + "\n",
         { headers: { "Content-Type": "application/x-ndjson" } },
       );
     }
+    const monitorState = stateFor(stateKey);
 
-    // Resolve missing venue IDs
-    if (resolveIds) {
-      const needsResolution = restaurants.filter(
-        (r) => r.resyVenueId === null && r.resyUrl !== null && !venueIdCache.has(r.id) && !venueResolutionFailed.has(r.id),
-      );
-      for (const r of needsResolution) {
-        const slug = r.resyUrl!.split("/venues/")[1];
-        if (!slug) { venueResolutionFailed.add(r.id); continue; }
-        const venueId = await resolveVenueId(slug);
-        if (venueId) {
-          venueIdCache.set(r.id, venueId);
-        } else {
-          venueResolutionFailed.add(r.id);
-          console.warn(`[Monitor] Could not resolve venue ID for ${r.id} (${slug}) — skipping future resolution`);
-        }
-        await delay(500 + Math.random() * 1000);
-      }
+    // Resolve venue ids that are missing from the data file (once per process).
+    const needsResolution = restaurants.filter(
+      (r) =>
+        r.resyVenueId === null && r.resyUrl !== null &&
+        (!restaurantIds || restaurantIds.includes(r.id)) &&
+        !venueIdCache.has(r.id) && !venueResolutionFailed.has(r.id),
+    );
+    for (const r of needsResolution.slice(0, 5)) {
+      const venueId = await resolveVenueId(r.resyUrl!);
+      if (venueId) venueIdCache.set(r.id, venueId);
+      else venueResolutionFailed.add(r.id);
+      await delay(300);
     }
 
-    // Determine monitorable restaurants
     const monitorable = restaurants
       .filter((r) => r.resyUrl !== null && (r.reservationMethod === "resy" || r.reservationMethod === "both"))
-      .map((r) => ({
-        ...r,
-        effectiveVenueId: r.resyVenueId ?? venueIdCache.get(r.id) ?? null,
-      }))
-      .filter((r) => r.effectiveVenueId !== null);
+      .map((r) => ({ ...r, effectiveVenueId: r.resyVenueId ?? venueIdCache.get(r.id) ?? null }));
 
-    const targets = restaurantIds
-      ? monitorable.filter((r) => restaurantIds.includes(r.id))
-      : monitorable;
-
-    if (targets.length === 0) {
-      return new Response(
-        JSON.stringify({ type: "done", pollResult: { error: "No monitorable restaurants found.", monitorableCount: 0 } }) + "\n",
-        { status: 400, headers: { "Content-Type": "application/x-ndjson" } },
-      );
-    }
+    const requested = restaurantIds ? monitorable.filter((r) => restaurantIds.includes(r.id)) : monitorable;
+    const unresolved = requested.filter((r) => r.effectiveVenueId === null);
+    const targets = requested.filter((r) => r.effectiveVenueId !== null);
 
     const quiet = isQuietHours();
     const monitored: MonitoredRestaurant[] = targets.map((r) => ({
@@ -135,44 +209,39 @@ export async function POST(request: Request) {
       advanceDays: r.advanceDays,
     }));
 
-    const isBaseline = monitorState.pollCount === 0;
-
-    // Use token from request body (client sends it) or fall back to server cache
-    let auth: { authToken: string; paymentMethodId?: number | null } | null = null;
-    if (authToken) {
-      // Resolve payment method for inline booking
-      const cached = getCachedAuth();
-      if (cached?.authToken === authToken) {
-        auth = cached;
-      } else if (autoBookIds && autoBookIds.length > 0) {
-        // Need payment method for auto-book — validate token
-        const validated = await setAuthFromToken(authToken);
-        if (!("error" in validated)) {
-          auth = validated;
-        } else {
-          auth = { authToken };
-        }
+    // Auto-book needs a validated Resy login with a card. Nothing is cached per
+    // server: this is the caller's own token, checked on this request.
+    const wantsAutoBook = Boolean(authToken && autoBookIds && autoBookIds.length > 0);
+    let autoBook: { authToken: string; paymentMethodId: number } | null = null;
+    let autoBookProblem: string | null = null;
+    if (wantsAutoBook) {
+      const accountKey = createHash("sha256").update(authToken!).digest("hex");
+      if (autoBookInFlight.has(accountKey)) {
+        autoBookProblem = "another tab or device is already auto-booking for this Resy account";
       } else {
-        auth = { authToken };
+        autoBookInFlight.add(accountKey);
+        autoBookLock = accountKey;
+        const validated = await validateResyToken(authToken!).catch(() => ({ error: "validation failed", invalid: false as const }));
+        if ("error" in validated) autoBookProblem = `Resy login could not be confirmed (${validated.error})`;
+        else if (validated.paymentMethodId == null) autoBookProblem = "Resy account has no payment method";
+        else autoBook = { authToken: authToken!, paymentMethodId: validated.paymentMethodId };
       }
-    } else {
-      auth = getCachedAuth();
     }
 
-    // Poll all restaurants every cycle (fast enough with 200-400ms gaps)
-    const pollTargets = monitored;
-
     const pollNum = monitorState.pollCount + 1;
-    const autoBookReady = !!(autoBookIds && autoBookIds.length > 0 && auth?.authToken && (paymentMethodId ?? (auth as { paymentMethodId?: number | null })?.paymentMethodId) != null);
-    console.log(`[Poll #${pollNum}] ${pollTargets.length}/${monitored.length} restaurants | party=${partySize} | auth=${!!auth?.authToken} | autoBook=${autoBookReady}(ids=${autoBookIds?.length ?? 0},pay=${paymentMethodId ?? (auth as { paymentMethodId?: number | null })?.paymentMethodId ?? "none"})`);
+    console.log(`[Poll #${pollNum}] ${monitored.length} restaurants | party=${partySize} | auth=${!!authToken} | autoBook=${autoBook ? autoBookIds!.length : 0}`);
 
-    // Stream response
     const encoder = new TextEncoder();
     const stream = new TransformStream();
     const writer = stream.writable.getWriter();
-
+    let clientGone = false;
     const write = async (data: unknown) => {
-      await writer.write(encoder.encode(JSON.stringify(data) + "\n"));
+      if (clientGone) return;
+      try {
+        await writer.write(encoder.encode(JSON.stringify(data) + "\n"));
+      } catch {
+        clientGone = true;
+      }
     };
 
     const processAsync = async () => {
@@ -180,287 +249,245 @@ export async function POST(request: Request) {
       const pollStart = Date.now();
       const TIME_BUDGET_MS = 100_000;
       let processedCount = 0;
+      let consecutiveRefusedBatches = 0;
 
-      // Reset error state and diagnostics at start of each poll
       resetConsecutiveErrors();
       resetPollDiagnostics();
-
-      // Warm up Imperva cookies before API calls (GET resy.com → fresh WAF cookies)
       await warmUpImperva();
 
-      // #8: Larger batch size for speed (3 during peak, 2 quiet, 1 if warm-up failed)
-      const cookiesValid = hasValidCookies();
-      const BATCH_SIZE = !cookiesValid ? 1 : quiet ? 2 : 3;
-      let consecutiveAllFailBatches = 0; // #7: Track consecutive all-fail batches
+      if (autoBookProblem) {
+        await write({ type: "autobook_unavailable", reason: autoBookProblem });
+      }
+      for (const r of unresolved) {
+        const failed: SerializableSlotDiff = {
+          restaurant: { id: r.id, name: r.name, resyVenueId: 0, resyUrl: r.resyUrl!, advanceDays: r.advanceDays },
+          currentSlots: [], newSlots: [], droppedSlots: [], totalAvailable: 0,
+          checkedAt: new Date().toISOString(), status: "failed", failure: "venue_not_found",
+        };
+        diffs.push(failed);
+        await write({ type: "result", diff: failed });
+      }
 
-      for (let batchStart = 0; batchStart < pollTargets.length; batchStart += BATCH_SIZE) {
+      const BATCH_SIZE = !hasValidCookies() ? 1 : quiet ? 2 : 3;
+
+      for (let batchStart = 0; batchStart < monitored.length; batchStart += BATCH_SIZE) {
+        if (clientGone) break;
         if (Date.now() - pollStart > TIME_BUDGET_MS) {
-          console.warn(`[Poll #${pollNum}] #7 Time budget hit after ${processedCount}/${pollTargets.length}`);
+          console.warn(`[Poll #${pollNum}] time budget hit after ${processedCount}/${monitored.length}`);
+          break;
+        }
+        // Stop pushing when Resy is plainly refusing us; the rest are reported as not checked.
+        if (consecutiveRefusedBatches >= 2) {
+          console.warn(`[Poll #${pollNum}] stopping early — Resy refused ${consecutiveRefusedBatches} batches in a row`);
           break;
         }
 
-        // #7: Early exit if first 3 batches ALL returned 0 slots AND we've checked 6+ restaurants
-        // (raised from 2 to avoid false positives when a few venues just have no availability)
-        if (consecutiveAllFailBatches >= 3 && processedCount >= 6) {
-          console.warn(`[Poll #${pollNum}] #7 Early exit — ${consecutiveAllFailBatches} consecutive batches returned 0 slots (likely WAF blocked)`);
-          break;
-        }
-
-        const batch = pollTargets.slice(batchStart, batchStart + BATCH_SIZE);
-
-        // Reset error counter between batches so one venue's 500s don't kill the rest
+        const batch = monitored.slice(batchStart, batchStart + BATCH_SIZE);
         resetConsecutiveErrors();
 
-        // Send progress for batch
         await write({
           type: "progress",
           restaurant: batch.map((r) => r.name).join(", "),
           index: processedCount,
-          total: pollTargets.length,
+          total: monitored.length,
         });
 
-        // Check all restaurants in this batch IN PARALLEL
         const batchResults = await Promise.all(
-          batch.map(async (restaurant) => {
-            const maxDates = dateLimits?.[restaurant.id] ?? 3;
-            const lookAhead = daysAhead ?? Math.min(restaurant.advanceDays, 14);
-            const effectiveLookAhead = quiet ? Math.min(lookAhead, 7) : lookAhead;
-            let dates = getForwardDates(effectiveLookAhead);
-
-            // Filter to preferred days if set — avoids wasting API calls on
-            // dates the user doesn't care about (e.g., checking Tue/Wed when
-            // user only wants Thu/Fri/Sat)
-            const prefDays = timeFilters?.preferredDays;
-            if (prefDays && prefDays.length > 0) {
-              const dayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-              const prefSet = new Set(prefDays);
-              dates = dates.filter(d => {
-                const dow = new Date(d + "T12:00:00").getDay();
-                return prefSet.has(dayNames[dow]);
-              });
+          batch.map(async (restaurant): Promise<SerializableSlotDiff> => {
+            const maxDates = Math.min(Math.max(dateLimits?.[restaurant.id] ?? 3, 1), MAX_FIND_DATES_PER_VENUE);
+            let check: VenueCheck & { windowEnd?: string | null };
+            try {
+              check = await checkRestaurant(restaurant, partySize, authToken, timeFilters, quiet ? Math.min(maxDates, 2) : maxDates);
+            } catch {
+              check = { slots: [], status: "failed", failure: "error", datesChecked: 0, datesFailed: 0 };
             }
 
-            // Limit to maxDates after filtering
-            dates = dates.slice(0, maxDates);
+            if (check.status === "failed") {
+              // Do NOT touch the snapshot: we learned nothing about availability.
+              const snapshot = monitorState.snapshots.get(restaurant.id);
+              const known = snapshot ? Array.from(snapshot.slots.values()) : [];
+              return {
+                restaurant,
+                currentSlots: known,
+                newSlots: [],
+                droppedSlots: [],
+                totalAvailable: known.length,
+                checkedAt: snapshot?.checkedAt ?? new Date().toISOString(),
+                status: "failed",
+                failure: (check.failure ?? "error") as CheckFailure,
+              };
+            }
 
-            const slots = await checkVenueAvailability(
-              restaurant.resyVenueId,
-              restaurant.name,
-              restaurant.resyUrl,
-              dates,
-              partySize,
-              auth?.authToken,
-              maxDates,
-            );
-
-            const diff = updateSnapshot(monitorState, restaurant, slots);
+            const diff = updateSnapshot(monitorState, restaurant, check.slots, { complete: check.status === "ok" });
+            const snapshot = monitorState.snapshots.get(restaurant.id)!;
             return {
-              restaurant: diff.restaurant,
-              currentSlots: slots,
+              restaurant,
+              currentSlots: Array.from(snapshot.slots.values()),
               newSlots: diff.newSlots,
               droppedSlots: diff.droppedSlots,
               totalAvailable: diff.totalAvailable,
               checkedAt: diff.checkedAt,
-            } as SerializableSlotDiff;
+              status: check.status,
+              ...(check.failure ? { failure: check.failure } : {}),
+              datesChecked: check.datesChecked,
+              windowEnd: check.windowEnd ?? null,
+            };
           }),
         );
 
-        // #7: Track consecutive all-fail batches for early exit
-        const batchHasSlots = batchResults.some(r => (r.currentSlots?.length ?? 0) > 0);
-        if (batchHasSlots) {
-          consecutiveAllFailBatches = 0;
-        } else {
-          consecutiveAllFailBatches++;
-        }
+        const refused = batchResults.every((r) => r.status === "failed" && (r.failure === "blocked" || r.failure === "rate_limited"));
+        consecutiveRefusedBatches = refused ? consecutiveRefusedBatches + 1 : 0;
 
-        // Stream each result + activity feed
         for (const serialized of batchResults) {
           diffs.push(serialized);
           processedCount++;
-
           await write({ type: "result", diff: serialized });
-
-          // Activity feed event for top bar
-          if (serialized.totalAvailable > 0) {
+          if (serialized.status !== "failed" && serialized.totalAvailable > 0) {
             await write({
               type: "activity",
               restaurant: serialized.restaurant.name,
+              restaurantId: serialized.restaurant.id,
               slotCount: serialized.totalAvailable,
               newCount: serialized.newSlots.length,
             });
           }
         }
 
-        // Inline auto-book: attempt booking from same serverless instance (shared cookies)
-        const effectivePaymentId = paymentMethodId ?? (auth as { paymentMethodId?: number | null })?.paymentMethodId;
-        if (autoBookIds && autoBookIds.length > 0 && auth?.authToken && effectivePaymentId != null) {
+        // ── Auto-book (one table per restaurant, only inside the user's windows) ──
+        if (autoBook) {
           for (const serialized of batchResults) {
-            if (!autoBookIds.includes(serialized.restaurant.id)) continue;
-            if (serialized.newSlots.length === 0 && !isBaseline) continue;
+            if (!autoBookIds!.includes(serialized.restaurant.id)) continue;
+            if (serialized.status === "failed") continue;
 
-            const candidates = isBaseline ? (serialized.currentSlots ?? []) : serialized.newSlots;
+            const candidates = serialized.currentSlots.filter((slot) => slotEligibleForAutoBook(slot, timeFilters));
             if (candidates.length === 0) continue;
 
-            // Filter by time preferences
-            const matching = timeFilters ? candidates.filter(slot => {
-              const { preferredDays, dayTimeWindows, blackoutDates } = timeFilters;
-              if (blackoutDates?.length && blackoutDates.some(bd => bd.date === slot.date)) return false;
-              if (!preferredDays?.length) return true;
-              const d = new Date(slot.date + "T12:00:00");
-              const dayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-              const dayName = dayNames[d.getDay()];
-              if (!preferredDays.includes(dayName)) return false;
-              const tw = dayTimeWindows?.[dayName];
-              if (tw) {
-                if (tw.start && slot.time < tw.start) return false;
-                if (tw.end && slot.time > tw.end) return false;
-              }
-              return true;
-            }) : candidates;
+            // Unattended booking needs to KNOW what the account already holds.
+            const lookup = await lookupExistingReservations(autoBook.authToken);
+            if (!lookup.known) {
+              await write({
+                type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
+                date: candidates[0].date, time: candidates[0].time, success: false,
+                error: "Skipped — could not read your existing Resy reservations, so auto-book will not risk a double booking.",
+              });
+              continue;
+            }
+            const today = nyDateString();
+            const already = lookup.reservations.find((r) => r.venueId === serialized.restaurant.resyVenueId && r.date >= today);
+            if (already) {
+              // Already holding a table here: auto-book for this restaurant is done.
+              await write({
+                type: "autobook_done", restaurantId: serialized.restaurant.id, restaurant: serialized.restaurant.name,
+                date: already.date, time: already.time,
+              });
+              continue;
+            }
 
-            if (matching.length === 0) continue;
-
-            // Fetch existing reservations for conflict check
-            let existing: Awaited<ReturnType<typeof fetchExistingReservations>> = [];
-            try {
-              existing = await fetchExistingReservations(auth.authToken);
-            } catch { /* continue without conflict check */ }
-
-            // Filter out time conflicts before attempting booking
-            const nonConflicting = matching.filter(slot => !hasTimeConflict(existing, slot.date, slot.time));
+            const nonConflicting = candidates.filter((slot) => !hasTimeConflict(lookup.reservations, slot.date, slot.time));
             if (nonConflicting.length === 0) continue;
 
-            // #6: Fetch slot details in PARALLEL (all at once), then book first success
-            const slotsForDetails = nonConflicting.slice(0, 5).map(s => ({ configToken: s.configToken, date: s.date, time: s.time }));
-            const parallelResult = await getSlotDetailsParallel(auth.authToken, slotsForDetails, partySize);
+            // New openings first, then earliest.
+            const newIds = new Set(serialized.newSlots.map((s) => s.id));
+            nonConflicting.sort((a, b) =>
+              Number(newIds.has(b.id)) - Number(newIds.has(a.id)) || a.date.localeCompare(b.date) || a.time.localeCompare(b.time),
+            );
 
-            if ("errors" in parallelResult) {
-              // All failed — log and stream failure for first slot
-              console.log(`[AutoBook] ${serialized.restaurant.name}: #6 all ${slotsForDetails.length} details failed`);
-              await write({
-                type: "booking",
-                restaurant: serialized.restaurant.name,
-                restaurantId: serialized.restaurant.id,
-                date: slotsForDetails[0].date,
-                time: slotsForDetails[0].time,
-                success: false,
-                error: `All ${slotsForDetails.length} slot details failed`,
-              });
-            } else {
-              // Got a bookable slot — try to book it
-              const { slot, details } = parallelResult;
-              const bookStart = Date.now();
-              const result = await bookReservation(auth.authToken, details.bookToken, effectivePaymentId);
-              const bookMs = Date.now() - bookStart;
-
-              if (result.success) {
-                console.log(`[AutoBook] BOOKED ${serialized.restaurant.name} ${slot.date} ${slot.time} in ${bookMs}ms`);
-                // Invalidate reservation cache so next restaurant's conflict check
-                // sees this new booking (prevents double-booking same evening)
-                invalidateReservationCache();
-                await write({
-                  type: "booking",
-                  restaurant: serialized.restaurant.name,
-                  restaurantId: serialized.restaurant.id,
-                  date: slot.date,
-                  time: slot.time,
-                  success: true,
-                  reservationId: result.reservationId,
-                });
-              } else {
-                console.log(`[AutoBook] Failed ${serialized.restaurant.name} ${slot.date} ${slot.time} in ${bookMs}ms: ${result.error}`);
-                await write({
-                  type: "booking",
-                  restaurant: serialized.restaurant.name,
-                  restaurantId: serialized.restaurant.id,
-                  date: slot.date,
-                  time: slot.time,
-                  success: false,
-                  error: result.error,
-                });
+            let booked = false;
+            let lastError = "no slot could be held";
+            let attemptedSlot = nonConflicting[0];
+            for (const slot of nonConflicting.slice(0, 3)) {
+              attemptedSlot = slot;
+              const details = await getSlotDetails(autoBook.authToken, slot.configToken, slot.date, partySize);
+              if ("error" in details) {
+                lastError = details.error;
+                continue;
               }
+              const result = await bookReservation(autoBook.authToken, details.bookToken, autoBook.paymentMethodId);
+              invalidateReservationCache(autoBook.authToken);
+              if (result.success) {
+                booked = true;
+                console.log(`[AutoBook] BOOKED ${serialized.restaurant.name} ${slot.date} ${slot.time}`);
+                await write({
+                  type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
+                  date: slot.date, time: slot.time, success: true, reservationId: result.reservationId,
+                });
+                break;
+              }
+              lastError = result.error ?? "booking failed";
+              if (result.uncertain) {
+                lastError = `No clear answer from Resy (${lastError}). The table MAY be booked — check Resy. Auto-book paused for this restaurant.`;
+                // Never try another slot while the outcome of this one is unknown.
+                await write({ type: "autobook_done", restaurantId: serialized.restaurant.id, restaurant: serialized.restaurant.name, date: slot.date, time: slot.time, uncertain: true });
+                break;
+              }
+            }
+            if (!booked) {
+              console.log(`[AutoBook] failed ${serialized.restaurant.name}: ${lastError}`);
+              await write({
+                type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
+                date: attemptedSlot.date, time: attemptedSlot.time, success: false, error: lastError,
+              });
             }
           }
         }
 
-        // #4: Gaussian-like jitter between restaurant batches (200-900ms, centered ~500ms)
-        if (batchStart + BATCH_SIZE < pollTargets.length) {
+        if (batchStart + BATCH_SIZE < monitored.length) {
           const r = (Math.random() + Math.random() + Math.random()) / 3;
           await delay(200 + r * 700);
         }
       }
 
-      // Include cached slots for unchecked restaurants
-      const checkedIds = new Set(diffs.map((d) => d.restaurant.id));
+      // Restaurants we never got to this poll: report honestly as not checked.
+      const seen = new Set(diffs.map((d) => d.restaurant.id));
       for (const restaurant of monitored) {
-        if (checkedIds.has(restaurant.id)) continue;
+        if (seen.has(restaurant.id)) continue;
         const snapshot = monitorState.snapshots.get(restaurant.id);
-        if (snapshot) {
-          const cachedSlots = Array.from(snapshot.slots.values());
-          const cachedDiff: SerializableSlotDiff = {
-            restaurant,
-            currentSlots: cachedSlots,
-            newSlots: [],
-            droppedSlots: [],
-            totalAvailable: cachedSlots.length,
-            checkedAt: snapshot.checkedAt,
-          };
-          diffs.push(cachedDiff);
-          await write({ type: "cached", diff: cachedDiff });
-        }
+        const known = snapshot ? Array.from(snapshot.slots.values()) : [];
+        const skipped: SerializableSlotDiff = {
+          restaurant,
+          currentSlots: known,
+          newSlots: [],
+          droppedSlots: [],
+          totalAvailable: known.length,
+          checkedAt: snapshot?.checkedAt ?? new Date().toISOString(),
+          status: "failed",
+          failure: consecutiveRefusedBatches >= 2 ? "blocked" : "error",
+        };
+        diffs.push(skipped);
+        await write({ type: "result", diff: skipped });
       }
 
+      const isBaseline = monitorState.pollCount === 0;
       monitorState.pollCount++;
       monitorState.lastPollAt = new Date().toISOString();
 
-      const totalSlots = diffs.reduce((sum, d) => sum + d.totalAvailable, 0);
+      const checkedOk = diffs.filter((d) => d.status !== "failed").length;
+      const failedCount = diffs.length - checkedOk;
       const totalNew = diffs.reduce((sum, d) => sum + d.newSlots.length, 0);
       const elapsed = ((Date.now() - pollStart) / 1000).toFixed(1);
-      const rlStats = getRateLimitStats();
-      const rlSuffix = rlStats.consecutiveErrors > 0 ? ` | errors=${rlStats.consecutiveErrors}` : "";
       const diag = getPollDiagnostics();
+      markPollSuccess(checkedOk > 0);
+      console.log(`[Poll #${monitorState.pollCount}] Done ${elapsed}s | ok=${checkedOk} failed=${failedCount} | ${totalNew} new | ${diag}`);
 
-      // Signal whether this poll had any successful API calls
-      const had200s = (rlStats.pollStatusCounts[200] ?? 0) > 0;
-      markPollSuccess(had200s);
-
-      // Per-restaurant summary (only when interesting — slots found or all-zero)
-      // Exclude bar-only restaurants (e.g. The Mulberry) from dinner-focused summaries
-      const isDinnerVenue = (restaurantId: string) => {
-        const r = restaurants.find(x => x.id === restaurantId);
-        return !r?.category || r.category.some(c => c !== "bar");
-      };
-      if (diffs.length > 0) {
-        const withSlots = diffs.filter(d => d.totalAvailable > 0 && isDinnerVenue(d.restaurant.id));
-        const withNew = diffs.filter(d => d.newSlots.length > 0 && isDinnerVenue(d.restaurant.id));
-        if (withSlots.length > 0) {
-          const summary = withSlots.map(d => `${d.restaurant.name}=${d.totalAvailable}${d.newSlots.length > 0 ? `(+${d.newSlots.length}new)` : ""}`).join(" | ");
-          console.log(`[Poll #${monitorState.pollCount}] Availability: ${summary}`);
-        }
-        if (withNew.length > 0) {
-          console.log(`[Poll #${monitorState.pollCount}] NEW SLOTS: ${withNew.map(d => `${d.restaurant.name} — ${d.newSlots.map(s => `${s.date} ${s.time}`).join(", ")}`).join(" | ")}`);
-        }
-        // WAF diagnosis
-        const total500s = rlStats.pollStatusCounts[500] ?? 0;
-        const totalReqs = Object.values(rlStats.pollStatusCounts).reduce((a, b) => a + b, 0);
-        if (total500s > 0 && total500s === totalReqs) {
-          console.warn(`[Poll #${monitorState.pollCount}] WAF BLOCKED — all ${total500s} requests returned 500. Likely Imperva blocking. Cookies may need refresh. Next poll will warm up.`);
-        }
-      }
-
-      console.log(`[Poll #${monitorState.pollCount}] Done ${elapsed}s | ${totalSlots} slots | ${totalNew} new${rlSuffix} | ${diag}`);
-
-      // Notifications
+      // Push notifications for genuinely new slots that match the user's filters.
       let notifyResult: { sent: string[]; failed: string[] } | undefined;
-      if (!isBaseline) {
+      if (notificationConfig.ntfy || notificationConfig.webhook) {
+        const channel = `${notificationConfig.ntfy?.topic ?? ""}|${notificationConfig.webhook?.url ?? ""}`;
+        const now = Date.now();
+        for (const [k, at] of pushSent) if (now - at > PUSH_DEDUPE_MS) pushSent.delete(k);
         const alerts = diffs
-          .filter((d) => d.newSlots.length > 0)
-          .map((d) => ({ restaurant: d.restaurant, newSlots: d.newSlots }));
-        if (alerts.length > 0) {
-          const url = new URL(request.url);
-          const baseUrl = `${url.protocol}//${url.host}`;
-          notifyResult = await sendNotifications(notificationConfig, alerts, baseUrl);
-        }
+          .map((d) => ({
+            restaurant: d.restaurant,
+            newSlots: d.newSlots.filter((s) => {
+              if (timeFilters && !slotMatchesFilters(s, timeFilters)) return false;
+              const key = `${channel}|${s.id}`;
+              if (pushSent.has(key)) return false;
+              pushSent.set(key, now);
+              return true;
+            }),
+          }))
+          .filter((a) => a.newSlots.length > 0);
+        if (alerts.length > 0) notifyResult = await sendNotifications(notificationConfig, alerts);
       }
 
       const result: MonitorPollResult = {
@@ -469,6 +496,8 @@ export async function POST(request: Request) {
         lastPollAt: monitorState.lastPollAt,
         isBaseline,
         summary: formatPollSummary(diffs, isBaseline),
+        checkedOk,
+        checkFailed: failedCount,
         rateLimitStats: getRateLimitStats(),
         diagnostics: diag,
         notificationsSent: notifyResult?.sent,
@@ -476,60 +505,26 @@ export async function POST(request: Request) {
       };
 
       await write({ type: "done", pollResult: result });
-      await writer.close();
+      await writer.close().catch(() => {});
     };
 
-    processAsync().catch(async (err) => {
-      console.error("[Poll] Stream error:", err);
-      try {
-        await write({ type: "error", error: err instanceof Error ? err.message : "Unknown error" });
-        await writer.close();
-      } catch { /* writer closed */ }
-    });
+    processAsync()
+      .catch(async (err) => {
+        console.error("[Poll] Stream error:", err instanceof Error ? err.message : err);
+        await write({ type: "error", error: "Monitor error" });
+        await writer.close().catch(() => {});
+      })
+      .finally(releaseAutoBookLock);
 
     return new Response(stream.readable, {
-      headers: {
-        "Content-Type": "application/x-ndjson",
-        "Transfer-Encoding": "chunked",
-        "Cache-Control": "no-cache",
-      },
+      headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" },
     });
   } catch (err) {
-    console.error("[Poll] Error:", err);
-    return new Response(
-      JSON.stringify({ type: "error", error: err instanceof Error ? err.message : "Unknown error" }) + "\n",
-      { status: 500, headers: { "Content-Type": "application/x-ndjson" } },
-    );
+    releaseAutoBookLock();
+    console.error("[Poll] Error:", err instanceof Error ? err.message : err);
+    return new Response(JSON.stringify({ type: "error", error: "Monitor error" }) + "\n", {
+      status: 500,
+      headers: { "Content-Type": "application/x-ndjson" },
+    });
   }
-}
-
-export async function GET() {
-  const { NextResponse } = await import("next/server");
-
-  const recentDiffs = monitorState.diffs.slice(0, 30).map((d) => ({
-    restaurant: d.restaurant,
-    newSlots: d.newSlots,
-    droppedSlots: d.droppedSlots,
-    totalAvailable: d.totalAvailable,
-    checkedAt: d.checkedAt,
-  }));
-
-  const restaurantStatus = Array.from(monitorState.snapshots.entries()).map(
-    ([id, snap]) => ({
-      restaurantId: id,
-      totalSlots: snap.slotIds.size,
-      lastChecked: snap.checkedAt,
-    }),
-  );
-
-  return NextResponse.json({
-    isRunning: monitorState.isRunning,
-    pollCount: monitorState.pollCount,
-    lastPollAt: monitorState.lastPollAt,
-    restaurantStatus,
-    recentDiffs,
-    rateLimitStats: getRateLimitStats(),
-    recommendedInterval: getRecommendedInterval(),
-    isQuietHours: isQuietHours(),
-  });
 }

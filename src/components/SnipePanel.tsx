@@ -4,6 +4,8 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 
 import type { Restaurant } from "@/data/restaurants";
 import type { LogLevel } from "@/lib/logger";
+import { apiFetch } from "@/lib/clientApi";
+import { diningDateForNextDrop, parseBookingTimeTo24, weekdayName } from "@/lib/nyTime";
 
 interface ScheduledSnipe {
   id: string;
@@ -14,15 +16,12 @@ interface ScheduledSnipe {
   timeRadius: number;
   snipeWindowSeconds: number;
   partySize: number;
-  dropTime: string; // "HH:MM" in ET — when to auto-launch
+  dropTime: string; // "HH:MM" New York time
+  dropAt: string; // ISO instant
   status: "waiting" | "running" | "completed" | "failed";
   result?: string;
   qstashScheduled?: boolean;
-}
-
-interface NotificationConfig {
-  email?: { enabled: boolean; to: string; gmailUser: string; gmailAppPassword: string };
-  ntfy?: { enabled: boolean; topic: string; server?: string };
+  notifies?: boolean;
 }
 
 interface Props {
@@ -31,9 +30,8 @@ interface Props {
   authToken?: string;
   partySize: number;
   dayTimeWindows?: Record<string, { start?: string; end?: string }>;
-  preferredDays?: string[];
-  notificationConfig?: NotificationConfig;
-  onBooked?: (event: Record<string, unknown>) => void;
+  /** ntfy topic to push the result to, if the user enabled ntfy */
+  ntfyTopic?: string;
   onLog?: (level: LogLevel, msg: string, data?: Record<string, unknown>) => void;
 }
 
@@ -44,15 +42,13 @@ const TIME_OPTIONS = [
   "20:00", "20:30", "21:00", "21:30", "22:00",
 ];
 
-const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-
 function timesFromWindows(
   dates: string[],
   windows: Record<string, { start?: string; end?: string }>,
 ): Set<string> {
   const result = new Set<string>();
   for (const date of dates) {
-    const dayName = DAY_NAMES[new Date(date + "T12:00:00").getDay()];
+    const dayName = weekdayName(date);
     const win = windows[dayName];
     if (!win) continue;
     for (const t of TIME_OPTIONS) {
@@ -60,17 +56,6 @@ function timesFromWindows(
     }
   }
   return result;
-}
-
-/** Parse "9:00 AM ET" → "09:00". Returns null if unparseable. */
-function parseBookingTimeTo24(bt: string | null | undefined): string | null {
-  if (!bt) return null;
-  const m = bt.match(/(\d+):(\d+)\s*(AM|PM)/i);
-  if (!m) return null;
-  let h = parseInt(m[1]);
-  if (m[3].toUpperCase() === "PM" && h !== 12) h += 12;
-  if (m[3].toUpperCase() === "AM" && h === 12) h = 0;
-  return `${String(h).padStart(2, "0")}:${m[2]}`;
 }
 
 const DROP_TIME_OPTIONS = [
@@ -88,27 +73,17 @@ function formatDateShort(dateStr: string): string {
   return d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
 }
 
-// Returns the dining date that will drop when the snipe fires at dropTime (ET).
-// Mirrors nextDropTimestamp logic: if dropTime already passed today ET, fires tomorrow.
+/** The dining date that opens at the next drop (New York time), or null if the window is unknown. */
 function getDropDate(restaurant: Restaurant, scheduleDropTime: string): string | null {
   if (!restaurant.advanceDays) return null;
-  const [h, m] = scheduleDropTime.split(":").map(Number);
-  const nowET = new Date(new Date().toLocaleString("en-US", { timeZone: "America/New_York" }));
-  const todayDropET = new Date(nowET);
-  todayDropET.setHours(h, m, 0, 0);
-  // If the drop time has already passed today, the snipe fires tomorrow
-  const fireDateET = new Date(nowET);
-  if (todayDropET.getTime() <= nowET.getTime()) {
-    fireDateET.setDate(fireDateET.getDate() + 1);
+  try {
+    return diningDateForNextDrop(restaurant.advanceDays, scheduleDropTime);
+  } catch {
+    return null;
   }
-  fireDateET.setDate(fireDateET.getDate() + restaurant.advanceDays);
-  const y = fireDateET.getFullYear();
-  const mo = String(fireDateET.getMonth() + 1).padStart(2, "0");
-  const d = String(fireDateET.getDate()).padStart(2, "0");
-  return `${y}-${mo}-${d}`;
 }
 
-export default function SnipePanel({ restaurants, isAuthenticated, authToken, partySize: defaultPartySize, dayTimeWindows, notificationConfig, onLog }: Props) {
+export default function SnipePanel({ restaurants, isAuthenticated, authToken, partySize: defaultPartySize, dayTimeWindows, ntfyTopic, onLog }: Props) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [snipePartySize, setSnipePartySize] = useState(defaultPartySize);
   const [dates, setDates] = useState<string[]>([]);
@@ -139,6 +114,11 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
     return latest;
   }, [selectedIds, restaurants, scheduleDropTime]);
   const [redisAvailable, setRedisAvailable] = useState<boolean | null>(null);
+  const [schedulingWarning, setSchedulingWarning] = useState<string | null>(null);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+
+  // The party size setting loads after first render.
+  useEffect(() => { setSnipePartySize(defaultPartySize); }, [defaultPartySize]);
 
   // Auto-derive times from settings windows when dates change (unless user customized)
   useEffect(() => {
@@ -178,14 +158,16 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
 
   const fetchScheduledSnipes = useCallback(async () => {
     try {
-      const res = await fetch("/api/scheduled-snipes");
+      const res = await apiFetch("/api/scheduled-snipes");
       if (res.ok) {
         const data = await res.json();
         setScheduledSnipes(data.snipes ?? []);
-        setRedisAvailable(!data.warning);
+        setRedisAvailable(data.schedulingAvailable !== false);
+        setSchedulingWarning(data.warning ?? null);
       }
     } catch {
       setRedisAvailable(false);
+      setSchedulingWarning("Could not reach the server.");
     }
   }, []);
 
@@ -257,15 +239,15 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
   const scheduleSnipe = async () => {
     if (selectedIds.size === 0 || dates.length === 0 || selectedTimes.size === 0 || !authToken) return;
     setSchedulingInProgress(true);
+    setScheduleError(null);
 
     try {
       const selectedRestaurants = restaurants.filter(r => selectedIds.has(r.id));
-      const res = await fetch("/api/scheduled-snipes", {
+      const res = await apiFetch("/api/scheduled-snipes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           restaurantIds: Array.from(selectedIds),
-          restaurantNames: selectedRestaurants.map(r => r.name),
           dates: [...dates],
           preferredTimes: Array.from(selectedTimes).sort(),
           timeRadius,
@@ -273,26 +255,25 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
           partySize: snipePartySize,
           dropTime: scheduleDropTime,
           authToken,
-          ...(notificationConfig ? { notificationConfig } : {}),
+          ...(ntfyTopic ? { ntfyTopic } : {}),
         }),
       });
+      const data = await res.json().catch(() => ({}));
 
-      if (res.ok) {
-        const data = await res.json();
+      if (res.ok && data.snipe) {
         const names = selectedRestaurants.map(r => r.name).join(", ");
-        onLog?.("success", `Snipe scheduled for ${formatTime12(scheduleDropTime)} ET — ${names} · ${dates.length} date(s) · ${selectedTimes.size} time(s)`, { id: data.id, qstashScheduled: data.qstashScheduled });
-        if (!data.qstashScheduled) {
-          onLog?.("warn", "QStash not configured — snipe saved but won't auto-fire");
-        }
+        onLog?.("success", `Snipe scheduled for ${formatTime12(scheduleDropTime)} New York time — ${names} · ${dates.length} date(s) · ${selectedTimes.size} time(s)`, { id: data.snipe.id });
         await fetchScheduledSnipes();
         // Reset selection so the user doesn't accidentally schedule again
         setSelectedIds(new Set());
         setDatesCustomized(false);
       } else {
-        const errData = await res.json().catch(() => ({}));
-        onLog?.("error", `Failed to schedule snipe: ${errData.error ?? res.statusText}`);
+        const message = data.error ?? `Could not schedule (HTTP ${res.status})`;
+        setScheduleError(message);
+        onLog?.("error", `Failed to schedule snipe: ${message}`);
       }
     } catch (err) {
+      setScheduleError("Could not reach the server.");
       onLog?.("error", `Schedule error: ${err instanceof Error ? err.message : String(err)}`);
     }
     finally { setSchedulingInProgress(false); }
@@ -300,7 +281,13 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
 
   const removeScheduledSnipe = async (id: string) => {
     try {
-      await fetch(`/api/scheduled-snipes?id=${id}`, { method: "DELETE" });
+      const res = await apiFetch(`/api/scheduled-snipes?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        onLog?.("error", `Could not remove snipe: ${data.error ?? `HTTP ${res.status}`}`);
+        await fetchScheduledSnipes();
+        return;
+      }
       setScheduledSnipes(prev => prev.filter(s => s.id !== id));
       onLog?.("info", `Snipe ${id.slice(-4)} removed`);
     } catch (err) {
@@ -315,7 +302,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
   const firstSelected = restaurants.find(r => selectedIds.has(r.id));
 
   const scheduleLabel = (() => {
-    if (!isAuthenticated) return "Auth required";
+    if (!isAuthenticated) return "Connect Resy first";
     if (selectedIds.size === 0) return "Select a restaurant above";
     if (dates.length === 0) return "Select a target date above";
     if (selectedTimes.size === 0) return "Select dining times above";
@@ -337,12 +324,9 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
         {/* Header */}
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="font-serif text-lg text-charcoal">Snipe Mode</h2>
-            <p className="text-xs text-stone-400 mt-0.5">Schedule a snipe to fire automatically when reservations drop</p>
+            <h2 className="font-serif text-lg text-charcoal">Schedule a snipe</h2>
+            <p className="text-xs text-stone-600 mt-0.5">Books a Resy table the moment a restaurant releases it — runs on the server, no browser needed.</p>
           </div>
-          {!isAuthenticated && (
-            <span className="text-xs text-red-500 bg-red-50 px-2 py-1 rounded-full border border-red-100">Auth required</span>
-          )}
         </div>
 
         {/* Step 1: Restaurant */}
@@ -351,7 +335,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
             <span className="w-5 h-5 rounded-full bg-charcoal text-white text-[10px] flex items-center justify-center font-bold shrink-0">1</span>
             <span className="text-sm font-semibold text-charcoal">Which restaurant?</span>
             {selectedIds.size > 0 && (
-              <button onClick={clearAllRestaurants} className="ml-auto text-[10px] text-stone-400 hover:text-stone-600 underline">Clear</button>
+              <button type="button" onClick={clearAllRestaurants} className="ml-auto text-xs text-stone-700 hover:text-charcoal underline px-2 py-1.5">Clear</button>
             )}
           </div>
 
@@ -366,7 +350,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
                   <span key={id} className="inline-flex items-center gap-1.5 bg-charcoal text-white text-xs font-medium px-2.5 py-1.5 rounded-lg">
                     <span>{r.name}</span>
                     {dropDate && <span className="text-white/60 text-[10px]">next: {formatDateShort(dropDate)}</span>}
-                    <button onClick={() => toggleRestaurant(id)} className="text-white/60 hover:text-white leading-none ml-0.5">&times;</button>
+                    <button type="button" onClick={() => toggleRestaurant(id)} aria-label={`Remove ${r.name}`} className="text-white/80 hover:text-white leading-none -mr-1.5 w-7 h-7 flex items-center justify-center"><span aria-hidden="true">&times;</span></button>
                   </span>
                 );
               })}
@@ -378,7 +362,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
               const isSelected = selectedIds.has(r.id);
               const dropDate = getDropDate(r, scheduleDropTime);
               return (
-                <button key={r.id} onClick={() => toggleRestaurant(r.id)} className={sel(isSelected)}>
+                <button key={r.id} type="button" aria-pressed={isSelected} onClick={() => toggleRestaurant(r.id)} className={sel(isSelected)}>
                   <span className="font-medium text-sm truncate">{r.name}</span>
                   <div className="text-right shrink-0 ml-3 leading-tight">
                     <div className={`text-[11px] ${isSelected ? "text-white/60" : "text-stone-400"}`}>
@@ -402,7 +386,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
             <span className="w-5 h-5 rounded-full bg-charcoal text-white text-[10px] flex items-center justify-center font-bold shrink-0">2</span>
             <span className="text-sm font-semibold text-charcoal">Target dining date</span>
             {selectedIds.size > 0 && dates.length === 0 && (
-              <button onClick={autoFillDropDates} className="ml-auto text-[11px] text-amber-600 hover:text-amber-800 font-medium underline">
+              <button type="button" onClick={autoFillDropDates} className="ml-auto text-xs text-amber-800 hover:text-amber-900 font-medium underline px-2 py-1.5">
                 Auto-fill from booking window
               </button>
             )}
@@ -410,14 +394,15 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
           <div className="flex gap-2 mb-2">
             <input
               type="date"
+              aria-label="Dining date to add"
               value={dateInput}
               min={minValidDate || undefined}
               onChange={(e) => { setDateInput(e.target.value); setDateError(""); }}
               onKeyDown={(e) => { if (e.key === "Enter" && dateInput) addDate(dateInput); }}
               className="flex-1 px-3 py-2 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-gold/50"
             />
-            <button onClick={() => addDate(dateInput)} disabled={!dateInput}
-              className="px-3 py-2 bg-charcoal text-white rounded-lg text-sm font-medium hover:bg-charcoal/90 disabled:opacity-40">
+            <button type="button" onClick={() => addDate(dateInput)} disabled={!dateInput}
+              className="px-4 py-2 bg-charcoal text-white rounded-lg text-sm font-medium hover:bg-charcoal/90 disabled:opacity-50">
               Add
             </button>
           </div>
@@ -429,11 +414,11 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
               {dates.map(d => (
                 <span key={d} className="inline-flex items-center gap-1 bg-stone-100 text-stone-700 px-2.5 py-1 rounded-lg text-xs">
                   {formatDateShort(d)}
-                  <button onClick={() => removeDate(d)} className="text-stone-400 hover:text-stone-600">&times;</button>
+                  <button type="button" onClick={() => removeDate(d)} aria-label={`Remove ${formatDateShort(d)}`} className="text-stone-600 hover:text-charcoal -mr-1.5 w-7 h-7 flex items-center justify-center"><span aria-hidden="true">&times;</span></button>
                 </span>
               ))}
               {dates.length > 1 && (
-                <button onClick={() => { setDates([]); setDatesCustomized(false); }} className="text-[10px] text-stone-400 hover:text-stone-600 underline px-1">Clear all</button>
+                <button type="button" onClick={() => { setDates([]); setDatesCustomized(false); }} className="text-xs text-stone-700 hover:text-charcoal underline px-2 py-1.5">Clear all</button>
               )}
             </div>
           )}
@@ -444,14 +429,14 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
           <div className="flex items-center gap-2 mb-2">
             <span className="w-5 h-5 rounded-full bg-charcoal text-white text-[10px] flex items-center justify-center font-bold shrink-0">3</span>
             <span className="text-sm font-semibold text-charcoal">Dining times</span>
-            <span className="text-[10px] text-stone-400">tap to select</span>
+            <span className="text-xs text-stone-600">tap to select</span>
             {timesCustomized && dayTimeWindows && (
               <button
                 onClick={() => {
                   const auto = timesFromWindows(dates, dayTimeWindows);
                   if (auto.size > 0) { setSelectedTimes(auto); setTimesCustomized(false); }
                 }}
-                className="ml-auto text-[10px] text-stone-400 hover:text-stone-600 underline"
+                className="ml-auto text-xs text-stone-600 hover:text-stone-600 underline"
               >
                 Reset to settings
               </button>
@@ -459,8 +444,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
           </div>
           <div className="flex flex-wrap gap-1.5">
             {TIME_OPTIONS.map(t => (
-              <button key={t} onClick={() => toggleTime(t)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+              <button key={t} type="button" aria-pressed={selectedTimes.has(t)} onClick={() => toggleTime(t)}
+                className={`px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
                   selectedTimes.has(t) ? "bg-charcoal text-white" : "bg-stone-100 text-stone-500 hover:bg-stone-200"
                 }`}>
                 {formatTime12(t)}
@@ -468,7 +453,7 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
             ))}
           </div>
           {selectedTimes.size === 0 && (
-            <p className="text-xs text-stone-400 mt-1.5">Select at least one time above</p>
+            <p className="text-xs text-stone-600 mt-1.5">Select at least one time above</p>
           )}
         </div>
 
@@ -476,13 +461,13 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
         <div>
           <div className="flex items-center gap-2 mb-2">
             <span className="w-5 h-5 rounded-full bg-charcoal text-white text-[10px] flex items-center justify-center font-bold shrink-0">4</span>
-            <span className="text-sm font-semibold text-charcoal">Drop time (ET)</span>
-            <span className="text-[10px] text-stone-400">when Resy opens booking</span>
+            <label htmlFor="snipe-drop-time" className="text-sm font-semibold text-charcoal">Drop time (New York)</label>
+            <span className="text-xs text-stone-600">when Resy opens booking</span>
           </div>
-          <select value={scheduleDropTime} onChange={(e) => setScheduleDropTime(e.target.value)}
+          <select id="snipe-drop-time" value={scheduleDropTime} onChange={(e) => setScheduleDropTime(e.target.value)}
             className="w-full px-3 py-2 border border-stone-200 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-gold/50">
             {[...new Set([...DROP_TIME_OPTIONS, scheduleDropTime])].sort().map(t => (
-              <option key={t} value={t}>{formatTime12(t)} ET</option>
+              <option key={t} value={t}>{formatTime12(t)}</option>
             ))}
           </select>
         </div>
@@ -490,15 +475,15 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
         {/* Party size + Advanced toggle */}
         <div className="flex items-center gap-3">
           <span className="text-xs text-stone-500 font-medium">Party:</span>
-          {([2, 3, 4] as const).map(size => (
-            <button key={size} onClick={() => setSnipePartySize(size)}
+          {Array.from(new Set([2, 3, 4, snipePartySize])).sort((a, b) => a - b).map(size => (
+            <button key={size} type="button" aria-pressed={snipePartySize === size} aria-label={`Party of ${size}`} onClick={() => setSnipePartySize(size)}
               className={`w-9 h-9 rounded-lg text-sm font-semibold transition-colors ${
                 snipePartySize === size ? "bg-charcoal text-white" : "bg-stone-100 text-stone-500 hover:bg-stone-200"
               }`}>
               {size}
             </button>
           ))}
-          <button onClick={() => setShowAdvanced(v => !v)} className="ml-auto text-[10px] text-stone-400 hover:text-stone-600 underline">
+          <button type="button" aria-expanded={showAdvanced} onClick={() => setShowAdvanced(v => !v)} className="ml-auto text-xs text-stone-700 hover:text-charcoal underline px-2 py-2">
             {showAdvanced ? "Hide advanced" : "Advanced options"}
           </button>
         </div>
@@ -507,8 +492,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
         {showAdvanced && (
           <div className="grid grid-cols-2 gap-3 bg-stone-50 border border-stone-100 rounded-xl p-3">
             <div>
-              <label className="block text-xs text-stone-500 mb-1">Time flexibility</label>
-              <select value={timeRadius} onChange={(e) => setTimeRadius(Number(e.target.value))}
+              <label htmlFor="snipe-radius" className="block text-xs text-stone-600 mb-1">Time flexibility</label>
+              <select id="snipe-radius" value={timeRadius} onChange={(e) => setTimeRadius(Number(e.target.value))}
                 className="w-full px-2 py-2 border border-stone-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-gold/50">
                 <option value={15}>±15 min</option>
                 <option value={30}>±30 min</option>
@@ -517,8 +502,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
               </select>
             </div>
             <div>
-              <label className="block text-xs text-stone-500 mb-1">Snipe window</label>
-              <select value={snipeWindow} onChange={(e) => setSnipeWindow(Number(e.target.value))}
+              <label htmlFor="snipe-window" className="block text-xs text-stone-600 mb-1">Snipe window</label>
+              <select id="snipe-window" value={snipeWindow} onChange={(e) => setSnipeWindow(Number(e.target.value))}
                 className="w-full px-2 py-2 border border-stone-200 rounded-lg text-xs bg-white focus:outline-none focus:ring-2 focus:ring-gold/50">
                 <option value={30}>30 sec</option>
                 <option value={60}>60 sec</option>
@@ -553,55 +538,61 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
           );
         })()}
 
+        {/* What will happen */}
+        {canSchedule && (
+          <div className="bg-stone-50 border border-stone-200 rounded-xl px-3.5 py-3 text-xs text-stone-700 leading-relaxed">
+            At <strong>{formatTime12(scheduleDropTime)} New York time</strong> the server polls Resy for {snipeWindow} seconds and books the <strong>first table for {snipePartySize}</strong> within ±{timeRadius} min of {Array.from(selectedTimes).sort().map(formatTime12).join(", ")} on {dates.map(formatDateShort).join(", ")}.
+            It books at most one table, on your Resy account, with your card on file{ntfyTopic ? ", and pushes the result to your ntfy topic" : ""}. Resy may still refuse the server; the result line below will say so.
+          </div>
+        )}
+
         {/* Primary action */}
         {redisAvailable === false ? (
-          <div className="w-full py-3 text-center text-xs text-stone-400 border border-dashed border-stone-200 rounded-xl">
-            Scheduling unavailable — add Upstash Redis env vars
+          <div role="alert" className="w-full py-3 px-3 text-center text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-xl">
+            {schedulingWarning ?? "Scheduling is unavailable on this server."}
           </div>
         ) : (
-          <button onClick={scheduleSnipe} disabled={!canSchedule || schedulingInProgress}
-            className="w-full py-3.5 bg-charcoal text-white rounded-xl text-sm font-semibold hover:bg-charcoal/90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+          <button type="button" onClick={scheduleSnipe} disabled={!canSchedule || schedulingInProgress}
+            className="w-full py-3.5 bg-charcoal text-white rounded-xl text-sm font-semibold hover:bg-charcoal/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
             {scheduleLabel}
           </button>
         )}
+        {scheduleError && <p role="alert" className="text-sm text-red-600">{scheduleError}</p>}
 
         {/* Scheduled snipes list */}
         {scheduledSnipes.length > 0 && (
-          <div className="border border-stone-200 rounded-xl overflow-hidden">
+          <section aria-label="Scheduled snipes" className="border border-stone-200 rounded-xl overflow-hidden">
             <div className="bg-stone-50 px-3 py-2 border-b border-stone-200">
-              <h3 className="text-xs font-semibold text-stone-600">Scheduled ({scheduledSnipes.length})</h3>
+              <h3 className="text-xs font-semibold text-stone-700">Your snipes ({scheduledSnipes.length})</h3>
             </div>
-            <div className="divide-y divide-stone-100">
+            <ul className="divide-y divide-stone-100">
               {scheduledSnipes.map(snipe => (
-                <div key={snipe.id} className="px-3 py-2.5 flex items-center gap-3">
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${
-                    snipe.status === "waiting" ? "bg-blue-400 animate-pulse" :
-                    snipe.status === "running" ? "bg-amber-400 animate-pulse" :
-                    snipe.status === "completed" ? "bg-emerald-500" : "bg-red-400"
-                  }`} />
+                <li key={snipe.id} className="px-3 py-2.5 flex items-start gap-3">
                   <div className="flex-1 min-w-0">
-                    <div className="text-xs font-medium text-stone-700 truncate">
-                      {snipe.restaurantNames.slice(0, 3).join(", ")}
-                      {snipe.restaurantNames.length > 3 && ` +${snipe.restaurantNames.length - 3}`}
-                    </div>
-                    <div className="text-[10px] text-stone-400">
-                      {snipe.dates.map(d => formatDateShort(d)).join(", ")} · Drop: {formatTime12(snipe.dropTime)} ET
-                      {snipe.qstashScheduled && <span className="text-blue-500 ml-1">· server</span>}
-                      {snipe.result && <span className="ml-1">· {snipe.result}</span>}
-                    </div>
+                    <p className="text-sm font-medium text-stone-800 break-words">
+                      {snipe.restaurantNames.join(", ")}
+                    </p>
+                    <p className="text-xs text-stone-600">
+                      {snipe.dates.map(d => formatDateShort(d)).join(", ")} · party of {snipe.partySize} · fires {new Date(snipe.dropAt).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} NY
+                    </p>
+                    {snipe.result && <p className={`text-xs mt-0.5 break-words ${snipe.status === "completed" ? "text-emerald-700" : "text-red-700"}`}>{snipe.result}</p>}
                   </div>
-                  <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                    snipe.status === "waiting" ? "bg-blue-100 text-blue-600" :
-                    snipe.status === "running" ? "bg-amber-100 text-amber-600" :
-                    snipe.status === "completed" ? "bg-emerald-100 text-emerald-600" : "bg-red-100 text-red-600"
-                  }`}>{snipe.status}</span>
-                  {(snipe.status === "waiting" || snipe.status === "completed" || snipe.status === "failed") && (
-                    <button onClick={() => removeScheduledSnipe(snipe.id)} className="text-stone-400 hover:text-stone-600 text-xs">&times;</button>
+                  <span className={`text-[11px] px-2 py-0.5 rounded-full font-medium shrink-0 ${
+                    snipe.status === "waiting" ? "bg-blue-100 text-blue-800" :
+                    snipe.status === "running" ? "bg-amber-100 text-amber-800" :
+                    snipe.status === "completed" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"
+                  }`}>{snipe.status === "completed" ? "booked" : snipe.status === "failed" ? "not booked" : snipe.status}</span>
+                  {snipe.status !== "running" && (
+                    <button type="button" onClick={() => removeScheduledSnipe(snipe.id)}
+                      aria-label={`${snipe.status === "waiting" ? "Cancel" : "Remove"} snipe for ${snipe.restaurantNames.join(", ")}`}
+                      className="w-9 h-9 -my-1 flex items-center justify-center text-stone-500 hover:text-red-600 shrink-0">
+                      <span aria-hidden="true" className="text-lg leading-none">&times;</span>
+                    </button>
                   )}
-                </div>
+                </li>
               ))}
-            </div>
-          </div>
+            </ul>
+          </section>
         )}
       </div>
     </div>

@@ -1,88 +1,111 @@
 /**
- * POST /api/cf-sync
- * Syncs Resy auth token + restaurant snipe config to the Cloudflare Worker.
- * The Worker handles drop-time auto-booking without needing the browser open.
+ * /api/cf-sync — bridge between the app and the Cloudflare Worker that books at
+ * drop time without a browser open.
+ *
+ * Env: RESY_RELAY_URL (the Worker's URL), RESY_RELAY_SECRET (must equal the
+ * Worker's RELAY_SECRET secret).
  */
 
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
+import { requireSession } from "@/lib/auth";
+import { isValidNtfyTopic } from "@/lib/notifications";
+import { validateResyToken } from "@/lib/resyBooking";
+import type { TimeFilters } from "@/lib/slotFilters";
+import { buildWorkerRestaurants } from "@/lib/workerSync";
 
-const CF_WORKER_URL = process.env.RESY_RELAY_URL;
-const CF_WORKER_SECRET = process.env.RESY_RELAY_SECRET;
+function workerConfig(): { url: string; secret: string } | { error: string } {
+  const url = process.env.RESY_RELAY_URL?.trim();
+  const secret = process.env.RESY_RELAY_SECRET?.trim();
+  if (!url) return { error: "RESY_RELAY_URL is not set on the server." };
+  if (!secret) return { error: "RESY_RELAY_SECRET is not set on the server." };
+  if (!/^https:\/\//i.test(url)) return { error: "RESY_RELAY_URL must be an https URL." };
+  return { url: url.replace(/\/+$/, ""), secret };
+}
 
-export async function POST(req: NextRequest) {
-  if (!CF_WORKER_URL) {
-    return NextResponse.json({ error: "RESY_RELAY_URL not configured" }, { status: 503 });
-  }
+/** POST — push the caller's Resy login, preferences and chosen restaurants to the Worker. */
+export async function POST(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
 
-  let body: {
-    authToken: string;
-    paymentMethodId: number;
+  const cfg = workerConfig();
+  if ("error" in cfg) return NextResponse.json({ error: cfg.error }, { status: 503 });
+
+  const body = (await request.json().catch(() => null)) as {
+    authToken?: string;
     ntfyTopic?: string;
-    restaurants: Array<{
-      id: string;
-      name: string;
-      resyVenueId: number;
-      advanceDays: number;
-      bookingTime: string | null;
-      partySize: number;
-      preferredTimes: string[];
-      enabled: boolean;
-    }>;
+    restaurants?: Array<{ id: string; partySize?: number }>;
+    prefs?: TimeFilters;
+  } | null;
+  if (!body?.authToken) return NextResponse.json({ error: "Connect your Resy account first" }, { status: 400 });
+
+  const resy = await validateResyToken(body.authToken);
+  if ("error" in resy) return NextResponse.json({ error: `Resy rejected your saved login (${resy.error}). Reconnect Resy.` }, { status: 400 });
+  if (resy.paymentMethodId == null) return NextResponse.json({ error: "Your Resy account has no payment method on file." }, { status: 400 });
+
+  const { accepted, rejected } = buildWorkerRestaurants(Array.isArray(body.restaurants) ? body.restaurants.slice(0, 40) : []);
+  const prefs = {
+    preferredDays: body.prefs?.preferredDays ?? [],
+    dayTimeWindows: body.prefs?.dayTimeWindows ?? {},
+    blackoutDates: (body.prefs?.blackoutDates ?? []).map((b) => b.date),
   };
 
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
-  }
-
-  if (!body.authToken || !body.paymentMethodId) {
-    return NextResponse.json({ error: "authToken and paymentMethodId required" }, { status: 400 });
-  }
-
-  const url = CF_WORKER_URL.replace(/\/$/, "") + "/config";
   const start = Date.now();
-
   try {
-    const res = await fetch(url, {
+    const res = await fetch(`${cfg.url}/config`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-API-Key": CF_WORKER_SECRET ?? "",
-      },
-      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+      headers: { "Content-Type": "application/json", "X-API-Key": cfg.secret },
+      body: JSON.stringify({
+        authToken: body.authToken,
+        paymentMethodId: resy.paymentMethodId,
+        ...(isValidNtfyTopic(body.ntfyTopic) ? { ntfyTopic: body.ntfyTopic } : {}),
+        prefs,
+        restaurants: accepted,
+      }),
     });
-
-    const data = await res.json().catch(() => ({}));
-    const ms = Date.now() - start;
-
+    const data = (await res.json().catch(() => ({}))) as { error?: string; restaurantCount?: number; rejected?: Array<{ id: string; name: string; reason: string }> };
     if (!res.ok) {
-      console.error(`[CFSync] Worker returned ${res.status} in ${ms}ms`, data);
-      return NextResponse.json({ error: `Worker error: ${res.status}`, details: data }, { status: 502 });
+      console.error(`[CFSync] Worker returned ${res.status} in ${Date.now() - start}ms`);
+      const hint = res.status === 401 ? " (RESY_RELAY_SECRET does not match the Worker's RELAY_SECRET)" : res.status === 503 ? " (the Worker has no RELAY_SECRET set)" : "";
+      return NextResponse.json({ error: `Worker error ${res.status}${hint}${data.error ? `: ${data.error}` : ""}` }, { status: 502 });
     }
-
-    console.log(`[CFSync] Synced ${body.restaurants.length} restaurants to CF Worker in ${ms}ms`);
-    return NextResponse.json({ ok: true, restaurantCount: body.restaurants.length, ms });
+    return NextResponse.json({
+      ok: true,
+      restaurantCount: data.restaurantCount ?? accepted.length,
+      rejected: [...rejected, ...(data.rejected ?? [])],
+    });
   } catch (err) {
-    console.error("[CFSync] Fetch error:", err);
-    return NextResponse.json({ error: "Failed to reach CF Worker", details: String(err) }, { status: 502 });
+    console.error("[CFSync] Fetch error:", err instanceof Error ? err.message : err);
+    return NextResponse.json({ error: "Could not reach the Cloudflare Worker." }, { status: 502 });
   }
 }
 
-export async function GET() {
-  if (!CF_WORKER_URL) {
-    return NextResponse.json({ configured: false, reason: "RESY_RELAY_URL not set" });
-  }
+/** GET — Worker status (no secrets). */
+export async function GET(request: Request) {
+  const session = requireSession(request);
+  if (!session.ok) return session.response;
 
-  const url = CF_WORKER_URL.replace(/\/$/, "") + "/status";
+  const cfg = workerConfig();
+  if ("error" in cfg) return NextResponse.json({ reachable: false, configured: false, reason: cfg.error });
 
   try {
-    const res = await fetch(url, {
-      headers: { "Cache-Control": "no-cache" },
+    const res = await fetch(`${cfg.url}/status`, {
+      signal: AbortSignal.timeout(10_000),
+      headers: { "X-API-Key": cfg.secret, "Cache-Control": "no-cache" },
     });
-    const data = await res.json().catch(() => ({}));
-    return NextResponse.json({ workerUrl: CF_WORKER_URL, ...data });
-  } catch (err) {
-    return NextResponse.json({ configured: false, error: String(err) });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      const reason = res.status === 401
+        ? "The Worker rejected the server's key (RESY_RELAY_SECRET does not match RELAY_SECRET)."
+        : res.status === 503
+          ? "The Worker has no RELAY_SECRET set."
+          : res.status === 404
+            ? "The deployed Worker is an older version — redeploy cf-worker."
+            : `Worker answered HTTP ${res.status}.`;
+      return NextResponse.json({ reachable: true, configured: false, reason });
+    }
+    return NextResponse.json({ reachable: true, ...data });
+  } catch {
+    return NextResponse.json({ reachable: false, configured: false, reason: "Could not reach the Cloudflare Worker." });
   }
 }

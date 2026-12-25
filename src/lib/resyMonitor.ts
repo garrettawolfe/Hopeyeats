@@ -1,11 +1,11 @@
 /**
  * Resy Reservation Monitor — detects net-new availability slots.
  *
- * Features:
  * - Slot diffing: compares current vs previous availability per restaurant
- * - Staggered restaurant polling: randomizes order and spreads requests
  * - Duplicate suppression: 10-minute cooldown per slot to avoid alert spam
- * - Polling strategy: smart intervals based on time-of-day and rate limit state
+ * - Failed checks never touch the snapshot (see updateSnapshot)
+ *
+ * State is one object per client; nothing here is shared between callers.
  */
 
 import type { AvailabilitySlot } from "./resyApi";
@@ -33,187 +33,142 @@ export interface MonitorSnapshot {
   checkedAt: string;
 }
 
-// ─── Duplicate Suppression ───────────────────────────────────────────────────
-
-/** Track recently-alerted slot IDs to avoid re-alerting within cooldown. */
-const recentAlerts = new Map<string, number>(); // slotId → timestamp
-const ALERT_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
-
-function isRecentlyAlerted(slotId: string): boolean {
-  const alertedAt = recentAlerts.get(slotId);
-  if (!alertedAt) return false;
-  if (Date.now() - alertedAt > ALERT_COOLDOWN_MS) {
-    recentAlerts.delete(slotId);
-    return false;
-  }
-  return true;
-}
-
-function markAlerted(slotId: string): void {
-  recentAlerts.set(slotId, Date.now());
-  // Prune old entries periodically
-  if (recentAlerts.size > 5000) {
-    const cutoff = Date.now() - ALERT_COOLDOWN_MS;
-    for (const [id, ts] of recentAlerts) {
-      if (ts < cutoff) recentAlerts.delete(id);
-    }
-  }
-}
-
 // ─── Monitor State ───────────────────────────────────────────────────────────
+
+const ALERT_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
 
 export interface MonitorState {
   snapshots: Map<string, MonitorSnapshot>;
-  diffs: SlotDiff[];
-  isRunning: boolean;
+  /** slotId → when it was last reported as new (suppresses flapping slots) */
+  recentAlerts: Map<string, number>;
   lastPollAt: string | null;
   pollCount: number;
+  lastUsedAt: number;
 }
 
 export function createMonitorState(): MonitorState {
   return {
     snapshots: new Map(),
-    diffs: [],
-    isRunning: false,
+    recentAlerts: new Map(),
     lastPollAt: null,
     pollCount: 0,
+    lastUsedAt: Date.now(),
   };
+}
+
+function isRecentlyAlerted(state: MonitorState, slotId: string, now: number): boolean {
+  const alertedAt = state.recentAlerts.get(slotId);
+  if (alertedAt === undefined) return false;
+  if (now - alertedAt > ALERT_COOLDOWN_MS) {
+    state.recentAlerts.delete(slotId);
+    return false;
+  }
+  return true;
+}
+
+function markAlerted(state: MonitorState, slotId: string, now: number): void {
+  state.recentAlerts.set(slotId, now);
+  if (state.recentAlerts.size > 5000) {
+    for (const [id, ts] of state.recentAlerts) {
+      if (now - ts > ALERT_COOLDOWN_MS) state.recentAlerts.delete(id);
+    }
+  }
 }
 
 // ─── Slot Diffing ────────────────────────────────────────────────────────────
 
-/**
- * Compare current slots against the previous snapshot for a restaurant.
- * Filters out recently-alerted slots to suppress duplicates.
- *
- * On the very first poll for a restaurant, all slots are recorded as baseline
- * (newSlots is populated for tracking but won't trigger alerts).
- */
-export function diffSlots(
-  restaurant: MonitoredRestaurant,
-  currentSlots: AvailabilitySlot[],
-  previousSnapshot: MonitorSnapshot | undefined,
-): SlotDiff {
-  const now = new Date().toISOString();
-  const currentIds = new Set(currentSlots.map((s) => s.id));
-
-  if (!previousSnapshot) {
-    // First poll — baseline. Mark all as "seen" so they don't alert later.
-    for (const slot of currentSlots) {
-      markAlerted(slot.id);
-    }
-    return {
-      restaurant,
-      newSlots: currentSlots,
-      droppedSlots: [],
-      totalAvailable: currentSlots.length,
-      checkedAt: now,
-    };
-  }
-
-  const previousIds = previousSnapshot.slotIds;
-
-  // New = in current but not in previous, and not recently alerted
-  const newSlots = currentSlots.filter(
-    (s) => !previousIds.has(s.id) && !isRecentlyAlerted(s.id),
-  );
-
-  // Mark new slots as alerted
-  for (const slot of newSlots) {
-    markAlerted(slot.id);
-  }
-
-  // Dropped = in previous but not in current
-  const droppedSlots: AvailabilitySlot[] = [];
-  for (const prevId of previousIds) {
-    if (!currentIds.has(prevId)) {
-      const slot = previousSnapshot.slots.get(prevId);
-      if (slot) droppedSlots.push(slot);
-    }
-  }
-
-  return {
-    restaurant,
-    newSlots,
-    droppedSlots,
-    totalAvailable: currentSlots.length,
-    checkedAt: now,
-  };
+export interface UpdateOptions {
+  /**
+   * true  — `currentSlots` is the complete picture: slots missing from it are gone.
+   * false — the check was only partly successful: keep previously seen slots
+   *         (we do not know they are gone) and only add what we did see.
+   */
+  complete: boolean;
+  now?: number;
 }
 
 /**
- * Update the monitor state with fresh availability data for a restaurant.
+ * Fold one successful (or partly successful) check into the state and report
+ * what is new. MUST NOT be called for a check that failed outright: an empty
+ * list from a blocked request is not "no availability", and recording it would
+ * make every real slot look brand new on the next good poll.
+ *
+ * The first time a restaurant is seen its slots are the baseline: they are
+ * returned as `currentSlots`, not as new.
  */
 export function updateSnapshot(
   state: MonitorState,
   restaurant: MonitoredRestaurant,
   currentSlots: AvailabilitySlot[],
-): SlotDiff {
-  const previousSnapshot = state.snapshots.get(restaurant.id);
-  const diff = diffSlots(restaurant, currentSlots, previousSnapshot);
+  options: UpdateOptions = { complete: true },
+): SlotDiff & { isFirstCheck: boolean } {
+  const now = options.now ?? Date.now();
+  const checkedAt = new Date(now).toISOString();
+  const previous = state.snapshots.get(restaurant.id);
 
-  const now = new Date().toISOString();
-  state.snapshots.set(restaurant.id, {
-    restaurantId: restaurant.id,
-    slotIds: new Set(currentSlots.map((s) => s.id)),
-    slots: new Map(currentSlots.map((s) => [s.id, s])),
-    checkedAt: now,
-  });
+  const merged = new Map<string, AvailabilitySlot>();
+  if (previous && !options.complete) {
+    for (const [id, slot] of previous.slots) merged.set(id, slot);
+  }
+  for (const slot of currentSlots) merged.set(slot.id, slot);
 
-  // Only record diffs with actual changes (skip baseline)
-  if (
-    previousSnapshot &&
-    (diff.newSlots.length > 0 || diff.droppedSlots.length > 0)
-  ) {
-    state.diffs.unshift(diff);
-    if (state.diffs.length > 200) {
-      state.diffs = state.diffs.slice(0, 200);
+  let newSlots: AvailabilitySlot[] = [];
+  const droppedSlots: AvailabilitySlot[] = [];
+
+  if (!previous) {
+    for (const slot of currentSlots) markAlerted(state, slot.id, now);
+  } else {
+    newSlots = currentSlots.filter((s) => !previous.slotIds.has(s.id) && !isRecentlyAlerted(state, s.id, now));
+    for (const slot of newSlots) markAlerted(state, slot.id, now);
+    if (options.complete) {
+      for (const [id, slot] of previous.slots) {
+        if (!merged.has(id)) droppedSlots.push(slot);
+      }
     }
   }
 
-  return diff;
-}
+  state.snapshots.set(restaurant.id, {
+    restaurantId: restaurant.id,
+    slotIds: new Set(merged.keys()),
+    slots: merged,
+    checkedAt,
+  });
 
-// ─── Restaurant Polling Strategy ─────────────────────────────────────────────
-
-/**
- * Shuffle an array using Fisher-Yates. Returns a new array.
- * Used to randomize restaurant polling order each cycle.
- */
-export function shuffleArray<T>(arr: T[]): T[] {
-  const result = [...arr];
-  for (let i = result.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [result[i], result[j]] = [result[j], result[i]];
-  }
-  return result;
-}
-
-/**
- * Split restaurants into batches for staggered polling.
- * This spreads requests over time instead of hitting all venues at once.
- */
-export function batchRestaurants(
-  restaurants: MonitoredRestaurant[],
-  batchSize: number = 3,
-): MonitoredRestaurant[][] {
-  const shuffled = shuffleArray(restaurants);
-  const batches: MonitoredRestaurant[][] = [];
-  for (let i = 0; i < shuffled.length; i += batchSize) {
-    batches.push(shuffled.slice(i, i + batchSize));
-  }
-  return batches;
+  return {
+    restaurant,
+    newSlots,
+    droppedSlots,
+    totalAvailable: merged.size,
+    checkedAt,
+    isFirstCheck: !previous,
+  };
 }
 
 // ─── Serializable types for API transport ────────────────────────────────────
 
+/**
+ * How a restaurant's check went this poll.
+ *   ok       — checked; `currentSlots` is the real answer (possibly empty)
+ *   partial  — some dates could not be checked; `currentSlots` is incomplete
+ *   failed   — could not be checked at all; see `failure`. Slots shown are the
+ *              last known ones, NOT a statement that nothing is available.
+ */
+export type CheckStatus = "ok" | "partial" | "failed";
+export type CheckFailureReason = "blocked" | "rate_limited" | "venue_not_found" | "error";
+
 export interface SerializableSlotDiff {
   restaurant: MonitoredRestaurant;
-  currentSlots: AvailabilitySlot[]; // ALL currently available slots
+  currentSlots: AvailabilitySlot[]; // ALL currently known slots
   newSlots: AvailabilitySlot[];
   droppedSlots: AvailabilitySlot[];
   totalAvailable: number;
   checkedAt: string;
+  status: CheckStatus;
+  failure?: CheckFailureReason;
+  /** how many dates in the booking window were looked at this poll */
+  datesChecked?: number;
+  /** last date Resy currently lets anyone book, when known */
+  windowEnd?: string | null;
 }
 
 export interface MonitorPollResult {
@@ -222,6 +177,10 @@ export interface MonitorPollResult {
   lastPollAt: string;
   isBaseline: boolean;
   summary: string;
+  /** restaurants whose check succeeded (fully or partly) this poll */
+  checkedOk: number;
+  /** restaurants that could not be checked this poll */
+  checkFailed: number;
   rateLimitStats?: {
     totalRequests: number;
     total429s: number;
@@ -237,7 +196,7 @@ export interface MonitorPollResult {
  * Format a human-readable summary of a poll result.
  */
 export function formatPollSummary(
-  diffs: SlotDiff[],
+  diffs: Array<Pick<SlotDiff, "totalAvailable" | "newSlots" | "droppedSlots">>,
   isBaseline: boolean,
 ): string {
   if (isBaseline) {
