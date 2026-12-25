@@ -29,7 +29,8 @@ const resyRestaurants = restaurants.filter(
   (r) =>
     (r.resyUrl !== null && (r.reservationMethod === "resy" || r.reservationMethod === "both")) ||
     r.reservationMethod === "opentable" ||
-    r.reservationMethod === "sevenrooms",
+    r.reservationMethod === "sevenrooms" ||
+    r.reservationMethod === "doordash",
 );
 
 interface BookingLog {
@@ -781,7 +782,7 @@ function HomeInner() {
   );
 
   const filtered = resyRestaurants.filter((r) => {
-    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms"
+    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms" || r.reservationMethod === "doordash"
       ? getExternalSlots(r.id).length
       : getFilteredSlots(r.id).length;
     if (filterMode === "available" && cnt === 0) return false;
@@ -796,9 +797,9 @@ function HomeInner() {
   });
 
   const sorted = [...filtered].sort((a, b) => {
-    const aSlots = a.reservationMethod === "opentable" || a.reservationMethod === "sevenrooms"
+    const aSlots = a.reservationMethod === "opentable" || a.reservationMethod === "sevenrooms" || a.reservationMethod === "doordash"
       ? getExternalSlots(a.id).length : getFilteredSlots(a.id).length;
-    const bSlots = b.reservationMethod === "opentable" || b.reservationMethod === "sevenrooms"
+    const bSlots = b.reservationMethod === "opentable" || b.reservationMethod === "sevenrooms" || b.reservationMethod === "doordash"
       ? getExternalSlots(b.id).length : getFilteredSlots(b.id).length;
     if (aSlots > 0 && bSlots === 0) return -1;
     if (bSlots > 0 && aSlots === 0) return 1;
@@ -806,7 +807,7 @@ function HomeInner() {
   });
 
   const totalSlots = resyRestaurants.reduce((sum, r) => {
-    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms"
+    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms" || r.reservationMethod === "doordash"
       ? getExternalSlots(r.id).length : getFilteredSlots(r.id).length;
     return sum + cnt;
   }, 0);
@@ -1205,7 +1206,7 @@ function HomeInner() {
         )}
 
         <footer className="mt-12 pt-6 border-t border-stone-200 text-center text-[10px] sm:text-xs text-stone-400 pb-4">
-          <p>WolfePack Eats · Monitoring {resyRestaurants.length} restaurants across Resy, OpenTable &amp; SevenRooms</p>
+          <p>WolfePack Eats · Monitoring {resyRestaurants.length} restaurants across Resy, OpenTable, SevenRooms &amp; DoorDash</p>
         </footer>
       </main>
 

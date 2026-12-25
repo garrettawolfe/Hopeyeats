@@ -63,9 +63,9 @@ export default function RestaurantMonitorCard({
   partySize = 2,
   lastBookingFailure,
 }: Props) {
-  const isExternal = restaurant.reservationMethod === "opentable" || restaurant.reservationMethod === "sevenrooms";
-  const platformLabel = restaurant.reservationMethod === "opentable" ? "OpenTable" : restaurant.reservationMethod === "sevenrooms" ? "SevenRooms" : null;
-  const platformColor = restaurant.reservationMethod === "opentable" ? "text-red-600 bg-red-50 border-red-200" : "text-purple-600 bg-purple-50 border-purple-200";
+  const isExternal = restaurant.reservationMethod === "opentable" || restaurant.reservationMethod === "sevenrooms" || restaurant.reservationMethod === "doordash";
+  const platformLabel = restaurant.reservationMethod === "opentable" ? "OpenTable" : restaurant.reservationMethod === "sevenrooms" ? "SevenRooms" : restaurant.reservationMethod === "doordash" ? "DoorDash" : null;
+  const platformColor = restaurant.reservationMethod === "opentable" ? "text-red-600 bg-red-50 border-red-200" : restaurant.reservationMethod === "doordash" ? "text-orange-600 bg-orange-50 border-orange-200" : "text-purple-600 bg-purple-50 border-purple-200";
   const hasSlots = isExternal ? externalSlots.length > 0 : slots.length > 0;
   const newCount = slots.filter((s) => newSlotIds.has(s.id)).length;
 
@@ -193,7 +193,9 @@ export default function RestaurantMonitorCard({
               const sortedDates = [...byDate.keys()].sort();
               const bookUrl = restaurant.reservationMethod === "opentable"
                 ? `https://www.opentable.com/${restaurant.openTableSlug}`
-                : `https://www.sevenrooms.com/reservations/${restaurant.sevenRoomsVenueId}`;
+                : restaurant.reservationMethod === "doordash"
+                  ? "https://www.doordash.com/consumer/cuisine/experience/"
+                  : `https://www.sevenrooms.com/reservations/${restaurant.sevenRoomsVenueId}`;
               return sortedDates.map((date) => {
                 const dateSlots = byDate.get(date)!;
                 return (
