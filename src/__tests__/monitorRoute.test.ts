@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { _resetResyPace, monitoringPausedUntil, recordAccepted, recordRefused } from "@/lib/resyPace";
 import { _resetBookingLocks } from "@/lib/bookingLock";
 import { getAuthConfig, issueSessionToken, SESSION_COOKIE } from "@/lib/auth";
 import type { AvailabilitySlot, CalendarResult, VenueCheck } from "@/lib/resyApi";
@@ -87,6 +88,7 @@ beforeEach(() => {
   fetchVenueCalendar.mockReset().mockResolvedValue(calendarWith([FRIDAY]));
   checkVenueAvailability.mockReset().mockResolvedValue(venueOk([slot(FRIDAY, "19:30")]));
   _resetBookingLocks();
+  _resetResyPace();
   validateResyToken.mockReset().mockResolvedValue({ authToken: "tok", paymentMethodId: 42, firstName: "", lastName: "", email: "", accountId: "id:1" });
   lookupExistingReservations.mockReset().mockResolvedValue({ reservations: [], known: true });
   getSlotDetails.mockReset().mockResolvedValue({ bookToken: "bt" });
@@ -136,10 +138,10 @@ describe("POST /api/resy-monitor — honest check status", () => {
     fetchVenueCalendar.mockResolvedValue({ ok: true, availableDates: [...fridays, SATURDAY], scheduledDates: [...fridays, SATURDAY], lastCalendarDay: fridays[4] });
     const r = await poll({});
     const opened = checkVenueAvailability.mock.calls[0][3] as string[];
-    expect(opened).toEqual(fridays.slice(0, 3));
+    expect(opened).toEqual(fridays.slice(0, 2));
     expect(opened).not.toContain(SATURDAY);
     expect(r.result!.status).toBe("ok");
-    expect(r.result!.moreAvailableDates).toEqual(fridays.slice(3));
+    expect(r.result!.moreAvailableDates).toEqual(fridays.slice(2));
   });
 
   it("pushes genuinely new matching tables once, and not to a second tab for the same channel", async () => {
@@ -256,9 +258,10 @@ describe("POST /api/resy-monitor — auto-book", () => {
     const first = poll(auto, "tab-1");
     // Give the first poll time to take the lock and reach the booking call.
     await new Promise((r) => setTimeout(r, 50));
-    const second = await poll(auto, "tab-2");
+    const secondPoll = poll(auto, "tab-2");
+    await new Promise((r) => setTimeout(r, 50));
     release();
-    const done = await first;
+    const [done, second] = await Promise.all([first, secondPoll]);
     expect(bookReservation).toHaveBeenCalledTimes(1);
     expect(done.bookings.filter((b) => b.success)).toHaveLength(1);
     expect(second.events.some((e) => e.type === "autobook_unavailable")).toBe(true);
@@ -268,5 +271,32 @@ describe("POST /api/resy-monitor — auto-book", () => {
     const third = await poll(auto, "tab-2");
     expect(third.events.some((e) => e.type === "autobook_unavailable")).toBe(false);
     expect(bookReservation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("pacing", () => {
+  const blocked: CalendarResult = { ok: false, reason: "blocked" } as CalendarResult;
+  const many = ["lilia", "misi", "carbone", "torrisi", "claud", "pastis"];
+
+  it("stops asking Resy after refusals, for every client, and says so", async () => {
+    fetchVenueCalendar.mockResolvedValue(blocked);
+    await poll({ restaurantIds: many });
+    const asked = fetchVenueCalendar.mock.calls.length;
+    expect(asked).toBeLessThan(many.length);
+    const r = await poll({ restaurantIds: many }, "another-tab");
+    expect(fetchVenueCalendar.mock.calls.length).toBe(asked);
+    expect(r.events.filter((e) => e.type === "result").every((e) => e.diff.failure === "blocked")).toBe(true);
+    expect(r.events.find((e) => e.type === "done")!.pollResult.pausedUntil).toBeGreaterThan(Date.now());
+  }, 20_000);
+
+  it("pauses longer each time, up to an hour, and forgets after a good poll", () => {
+    const minutes = (n: number) => n * 60_000;
+    expect(recordRefused(0)).toBe(minutes(10));
+    expect(recordRefused(0)).toBe(minutes(20));
+    for (let i = 0; i < 5; i++) recordRefused(0);
+    expect(recordRefused(0)).toBe(minutes(60));
+    expect(monitoringPausedUntil(minutes(61))).toBeNull();
+    recordAccepted();
+    expect(recordRefused(0)).toBe(minutes(10));
   });
 });

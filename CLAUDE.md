@@ -46,7 +46,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 
 | Page | Purpose |
 |------|---------|
-| `page.tsx` | Live tab: polling loop, restaurant cards, tap-to-book, auto-book toggles, settings drawer, activity log. The loop reads everything through refs so it never runs on a stale closure. Auto-book restaurants are checked every poll; the rest rotate in groups of 15; OpenTable/SevenRooms every 5th cycle. |
+| `page.tsx` | Live tab: polling loop, restaurant cards, tap-to-book, auto-book toggles, settings drawer, activity log. The loop reads everything through refs so it never runs on a stale closure. Auto-book restaurants are checked every poll; the rest rotate in groups of 10 every ~90 s; OpenTable/SevenRooms every 5th cycle. |
 | `snipe/page.tsx` | Schedule a server-side snipe for the next drop. |
 | `notify/page.tsx` | Bulk-place Resy "Notify Me" requests. |
 
@@ -65,6 +65,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `resyBooking.ts` | `validateResyToken`, `getSlotDetails`, `bookReservation` (flags `uncertain` outcomes), reservation lookup and meal-period conflicts |
 | `resyMonitor.ts` | Per-client snapshot diffing. `updateSnapshot` must not be called for a failed check. |
 | `slotSelection.ts` / `slotFilters.ts` | What counts as an acceptable slot (shared by browser and server). Unattended booking requires explicit days and a bounded window. |
+| `resyPace.ts` | One monitoring poll at a time server-wide; stops all monitoring requests for 10–60 min when Resy refuses. Do not raise the polling rate: ~270 requests in 35 s got the Railway address refused, which also threatens booking. |
 | `bookingLock.ts` | Per-account, per-date booking lock shared by snipes, auto-book and tap-to-book |
 | `snipeRunner.ts` | The snipe loop (pure, dependency-injected, heavily tested) |
 | `snipeStore.ts` / `snipeValidation.ts` | Snipes in Redis (one hash field each, atomic run claim), request validation |

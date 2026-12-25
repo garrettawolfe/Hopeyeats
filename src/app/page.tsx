@@ -43,10 +43,10 @@ const isResy = (id: string) => {
 };
 
 /** Monitor-only restaurants are checked in rotating groups of this size. */
-const ROTATION_GROUP_SIZE = 15;
+const ROTATION_GROUP_SIZE = 10;
 /** OpenTable / SevenRooms are checked every Nth cycle (~5 minutes). */
 const EXTERNAL_EVERY_N_CYCLES = 5;
-const BASE_INTERVAL_MS = 60_000;
+const BASE_INTERVAL_MS = 90_000;
 
 interface BookingLog {
   id: string;
@@ -137,6 +137,7 @@ function HomeInner() {
   const [mealFilter, setMealFilter] = useState<"all" | "dinner" | "bar" | "brunch">("all");
   const [debugLog, setDebugLog] = useState<LogEntry[]>([]);
   const [showDebugLog, setShowDebugLog] = useState(false);
+  const [pausedUntil, setPausedUntil] = useState<number | null>(null);
   const [consecutiveFails, setConsecutiveFails] = useState(0);
 
   const addLog = useCallback((level: LogLevel, module: string, msg: string, data?: Record<string, unknown>) => {
@@ -229,11 +230,11 @@ function HomeInner() {
         : realFilters;
     const partySize = currentSettings.partySize;
 
-    // Auto-book restaurants every poll; the rest in rotating groups (all of them on the first poll).
+    // Auto-book restaurants every poll; the rest in rotating groups. Asking about all of them at once gets the server refused.
     const tier1 = Array.from(autoBookRef.current).filter((id) => monitored.has(id) && isResy(id));
     const others = Array.from(monitored).filter((id) => isResy(id) && !tier1.includes(id));
     let tier2 = others;
-    if (cycle > 0 && others.length > ROTATION_GROUP_SIZE) {
+    if (others.length > ROTATION_GROUP_SIZE) {
       const groups = Math.ceil(others.length / ROTATION_GROUP_SIZE);
       const g = cycle % groups;
       tier2 = others.slice(g * ROTATION_GROUP_SIZE, (g + 1) * ROTATION_GROUP_SIZE);
@@ -323,6 +324,7 @@ function HomeInner() {
               const result = event.pollResult as MonitorPollResult;
               setLastPollTime(new Date().toISOString());
               setPollCount((c) => c + 1);
+              setPausedUntil(result.pausedUntil ?? null);
               setLastPollStats({ ok: result.checkedOk ?? 0, failed: result.checkFailed ?? 0 });
               setNewSlotIds(result.isBaseline ? new Set() : streamNew);
 
@@ -434,7 +436,7 @@ function HomeInner() {
       await pollRef.current();
       if (stopped) return;
       const fails = consecutiveFailsRef.current;
-      // 60–78s normally; doubled per consecutive fully-failed poll, up to 8x.
+      // 90–117s normally; doubled per consecutive fully-failed poll, up to 8x.
       const interval = BASE_INTERVAL_MS * (1 + Math.random() * 0.3) * Math.min(2 ** fails, 8);
       timer = setTimeout(loop, interval);
     };
@@ -696,7 +698,7 @@ function HomeInner() {
         {consecutiveFails >= 1 && (
           <div role="alert" className="mb-4 bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 text-sm text-amber-900">
             <strong>Resy could not be checked</strong> on the last {consecutiveFails} poll{consecutiveFails !== 1 ? "s" : ""} — its bot protection is refusing this server, or Resy is down.
-            Cards below show the last known tables, not current availability. Checks are slowed to about every {Math.round(60 * Math.min(2 ** consecutiveFails, 8) / 60)} min and resume on their own.
+            Cards below show the last known tables, not current availability. {pausedUntil ? `The server is giving Resy a rest until about ${new Date(pausedUntil).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}, then tries again on its own.` : <>Checks are slowed to about every {Math.round((BASE_INTERVAL_MS / 60_000) * Math.min(2 ** consecutiveFails, 8))} min and resume on their own.</>}
           </div>
         )}
         {consecutiveFails === 0 && lastPollStats && lastPollStats.failed > 0 && (

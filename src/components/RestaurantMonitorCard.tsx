@@ -67,7 +67,7 @@ function statusLine(restaurant: Restaurant, check: CardCheckState | null, isExte
   if (restaurant.reservationMethod === "doordash") {
     return { text: "Not monitored — DoorDash has no availability feed this app can read. Check in the DoorDash app.", tone: "warn" };
   }
-  if (!check) return { text: "Waiting for first check…", tone: "muted" };
+  if (!check) return { text: "In the queue for its first check…", tone: "muted" };
   const at = new Date(check.checkedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const platform = isExternal ? PLATFORM[restaurant.reservationMethod]?.label ?? "The platform" : "Resy";
 

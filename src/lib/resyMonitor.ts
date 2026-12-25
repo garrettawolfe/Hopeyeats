@@ -194,6 +194,8 @@ export interface SerializableSlotDiff {
 }
 
 export interface MonitorPollResult {
+  /** monitoring is not asking Resy anything until this time (ms), because it refused us */
+  pausedUntil?: number | null;
   diffs: SerializableSlotDiff[];
   pollCount: number;
   lastPollAt: string;

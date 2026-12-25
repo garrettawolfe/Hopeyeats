@@ -95,6 +95,9 @@ export interface SnipeOutcome {
 }
 
 const POLL_PAUSE_MS = 300;
+/** New dates go in the first seconds; after that, ease off so Resy does not start refusing. */
+const FAST_PHASE_MS = 20_000;
+const SLOW_POLL_PAUSE_MS = 1500;
 const STAGGER_MS = 150;
 const MAX_DETAILS_PER_ROUND = 3;
 const ABORT_CHECK_EVERY_MS = 5000;
@@ -345,7 +348,8 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
     if (deps.now() < params.deadlineMs) {
       // Back off harder when Resy is refusing us; hammering a block makes it worse.
       const allRefused = results.every((r) => !r.result.ok && (r.result.reason === "blocked" || r.result.reason === "rate_limited"));
-      await deps.sleep(allRefused ? 1500 : POLL_PAUSE_MS);
+      const slow = allRefused || deps.now() - params.startAtMs > FAST_PHASE_MS;
+      await deps.sleep(slow ? SLOW_POLL_PAUSE_MS : POLL_PAUSE_MS);
     }
   }
 

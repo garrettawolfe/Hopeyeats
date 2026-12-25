@@ -36,6 +36,7 @@ import {
   type MonitorState,
   type SerializableSlotDiff,
 } from "@/lib/resyMonitor";
+import { monitoringPausedUntil, oneAtATime, recordAccepted, recordRefused } from "@/lib/resyPace";
 import { sanitizeNotificationConfig, sendNotifications, type NotificationConfig } from "@/lib/notifications";
 import { filterDatesByPreference, slotEligibleForAutoBook, slotMatchesFilters, type TimeFilters } from "@/lib/slotFilters";
 
@@ -289,7 +290,9 @@ export async function POST(request: Request) {
 
       resetConsecutiveErrors();
       resetPollDiagnostics();
-      await warmUpImperva();
+      const paused = monitoringPausedUntil() !== null;
+      if (paused) console.log(`[Poll #${pollNum}] skipped — monitoring is paused after Resy refused this server`);
+      else await warmUpImperva();
 
       if (autoBookProblem) {
         await write({ type: "autobook_unavailable", reason: autoBookProblem });
@@ -304,10 +307,10 @@ export async function POST(request: Request) {
         await write({ type: "result", diff: failed });
       }
 
-      const BATCH_SIZE = !hasValidCookies() ? 1 : quiet ? 2 : 3;
+      const BATCH_SIZE = hasValidCookies() ? 2 : 1;
 
       for (let batchStart = 0; batchStart < monitored.length; batchStart += BATCH_SIZE) {
-        if (clientGone) break;
+        if (clientGone || paused) break;
         if (Date.now() - pollStart > TIME_BUDGET_MS) {
           console.warn(`[Poll #${pollNum}] time budget hit after ${processedCount}/${monitored.length}`);
           break;
@@ -330,7 +333,7 @@ export async function POST(request: Request) {
 
         const batchResults = await Promise.all(
           batch.map(async (restaurant): Promise<SerializableSlotDiff> => {
-            const maxDates = Math.min(Math.max(dateLimits?.[restaurant.id] ?? 3, 1), MAX_FIND_DATES_PER_VENUE);
+            const maxDates = Math.min(Math.max(dateLimits?.[restaurant.id] ?? 2, 1), MAX_FIND_DATES_PER_VENUE);
             let check: RestaurantCheck;
             try {
               check = await checkRestaurant(restaurant, partySize, authToken, timeFilters, quiet ? Math.min(maxDates, 2) : maxDates);
@@ -497,7 +500,7 @@ export async function POST(request: Request) {
 
         if (batchStart + BATCH_SIZE < monitored.length) {
           const r = (Math.random() + Math.random() + Math.random()) / 3;
-          await delay(200 + r * 700);
+          await delay(800 + r * 1200);
         }
       }
 
@@ -515,7 +518,7 @@ export async function POST(request: Request) {
           totalAvailable: known.length,
           checkedAt: snapshot?.checkedAt ?? new Date().toISOString(),
           status: "failed",
-          failure: consecutiveRefusedBatches >= 2 ? "blocked" : "error",
+          failure: paused || consecutiveRefusedBatches >= 2 ? "blocked" : "error",
         };
         diffs.push(skipped);
         await write({ type: "result", diff: skipped });
@@ -531,6 +534,12 @@ export async function POST(request: Request) {
       const elapsed = ((Date.now() - pollStart) / 1000).toFixed(1);
       const diag = getPollDiagnostics();
       markPollSuccess(checkedOk > 0);
+      if (consecutiveRefusedBatches >= 2) {
+        const until = recordRefused();
+        console.warn(`[Poll #${pollNum}] Resy is refusing this server — no monitoring requests until ${new Date(until).toISOString()}`);
+      } else if (checkedOk > 0) {
+        recordAccepted();
+      }
       console.log(`[Poll #${monitorState.pollCount}] Done ${elapsed}s | ok=${checkedOk} failed=${failedCount} | ${totalNew} new | ${diag}`);
 
       // Push notifications for genuinely new slots that match the user's filters.
@@ -562,6 +571,7 @@ export async function POST(request: Request) {
         summary: formatPollSummary(diffs, isBaseline),
         checkedOk,
         checkFailed: failedCount,
+        pausedUntil: monitoringPausedUntil(),
         rateLimitStats: getRateLimitStats(),
         diagnostics: diag,
         notificationsSent: notifyResult?.sent,
@@ -572,7 +582,7 @@ export async function POST(request: Request) {
       await writer.close().catch(() => {});
     };
 
-    processAsync()
+    oneAtATime(processAsync)
       .catch(async (err) => {
         console.error("[Poll] Stream error:", err instanceof Error ? err.message : err);
         await write({ type: "error", error: "Monitor error" });
