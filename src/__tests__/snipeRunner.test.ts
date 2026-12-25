@@ -288,6 +288,16 @@ describe("runSnipe", () => {
     expect(w.settled).toEqual(["2026-02-13:booked"]);
   });
 
+  it("tries a free date when better tables are all on a date someone else is booking", async () => {
+    const crowded = ["19:00", "19:15", "19:30"].map((t) => slot(418, "2026-02-13", t));
+    const w = makeWorld({ findResult: FOUND, rounds: [[...crowded, slot(418, "2026-02-14", "18:45")]] });
+    const d = depsFor(w, 2);
+    d.parse = () => w.rounds[0];
+    d.claimDate = async (date) => date === "2026-02-14";
+    const out = await runSnipe(params(w, { dates: ["2026-02-13", "2026-02-14"] }), d);
+    expect(out.booking).toMatchObject({ date: "2026-02-14" });
+  });
+
   it("survives one failed re-read of the reservations", async () => {
     const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]] });
     const d = depsFor(w);

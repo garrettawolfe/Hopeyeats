@@ -88,6 +88,7 @@ function delay(ms: number): Promise<void> {
 
 const MAX_FIND_DATES_PER_VENUE = 4;
 const MAX_WINDOW_DAYS = 45;
+const STALLED_CLIENT_MS = 10_000;
 
 /**
  * Check one restaurant: ask the calendar which days in the booking window have
@@ -251,7 +252,9 @@ export async function POST(request: Request) {
     let autoBookProblem: string | null = null;
     if (wantsAutoBook) {
       const accountKey = createHash("sha256").update(authToken!).digest("hex");
-      if (autoBookInFlight.has(accountKey)) {
+      if (monitoringPausedUntil() !== null) {
+        autoBookProblem = "Resy is refusing this server, so checks are paused";
+      } else if (autoBookInFlight.has(accountKey)) {
         autoBookProblem = "another tab or device is already auto-booking for this Resy account";
       } else {
         autoBookInFlight.add(accountKey);
@@ -270,17 +273,31 @@ export async function POST(request: Request) {
     const encoder = new TextEncoder();
     const stream = new TransformStream();
     const writer = stream.writable.getWriter();
-    let clientGone = false;
+    // Nothing may be booked for a page that has been closed, so notice it at once.
+    let clientGone = request.signal.aborted;
+    const leave = () => { clientGone = true; };
+    request.signal.addEventListener("abort", leave);
+    writer.closed.catch(leave);
     const write = async (data: unknown) => {
       if (clientGone) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await writer.write(encoder.encode(JSON.stringify(data) + "\n"));
+        // A client that stops reading must not hold up everyone else's polls.
+        const stalled = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("client stalled")), STALLED_CLIENT_MS); });
+        await Promise.race([writer.write(encoder.encode(JSON.stringify(data) + "\n")), stalled]);
       } catch {
         clientGone = true;
+        writer.abort().catch(() => {});
+      } finally {
+        clearTimeout(timer);
       }
     };
 
     const processAsync = async () => {
+      if (clientGone) {
+        await writer.abort().catch(() => {});
+        return;
+      }
       const diffs: SerializableSlotDiff[] = [];
       const pollStart = Date.now();
       const TIME_BUDGET_MS = 100_000;
@@ -411,6 +428,7 @@ export async function POST(request: Request) {
         // ── Auto-book (one table per restaurant, only inside the user's windows) ──
         if (autoBook) {
           for (const serialized of batchResults) {
+            if (clientGone) break;
             if (!autoBookIds!.includes(serialized.restaurant.id)) continue;
             if (serialized.status === "failed") continue;
 
@@ -459,6 +477,7 @@ export async function POST(request: Request) {
                 lastError = details.error;
                 continue;
               }
+              if (clientGone) break;
               const claim = await autoBook.lock.acquire(slot.date);
               if (!claim.ok) {
                 lastError = claim.state === "uncertain"
@@ -534,7 +553,8 @@ export async function POST(request: Request) {
       const elapsed = ((Date.now() - pollStart) / 1000).toFixed(1);
       const diag = getPollDiagnostics();
       markPollSuccess(checkedOk > 0);
-      if (consecutiveRefusedBatches >= 2) {
+      const allRefused = !clientGone && !paused && diffs.length > 0 && diffs.every((d) => d.failure === "blocked" || d.failure === "rate_limited");
+      if (consecutiveRefusedBatches >= 2 || allRefused) {
         const until = recordRefused();
         console.warn(`[Poll #${pollNum}] Resy is refusing this server — no monitoring requests until ${new Date(until).toISOString()}`);
       } else if (checkedOk > 0) {

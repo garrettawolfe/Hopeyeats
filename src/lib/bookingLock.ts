@@ -18,14 +18,18 @@ export type LockState = "held" | "booked" | "uncertain";
 const HELD_SECONDS = 180;
 const BOOKED_SECONDS = 180;
 const UNCERTAIN_SECONDS = 24 * 60 * 60;
-const RELEASE_IF_OWNER = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+const SECONDS: Record<LockState, number> = { held: HELD_SECONDS, booked: BOOKED_SECONDS, uncertain: UNCERTAIN_SECONDS };
+/** KEYS[1]; ARGV: expected value, [new value, ttl seconds]. Without a new value the key is deleted. */
+const COMPARE_AND_SWAP =
+  "if redis.call('get', KEYS[1]) ~= ARGV[1] then return 0 end " +
+  "if ARGV[2] then redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3]) else redis.call('del', KEYS[1]) end return 1";
 
 const memory = new Map<string, { value: string; expiresAt: number }>();
 
 export interface BookingLock {
   /** Take the date. On refusal, says what is holding it. */
   acquire: (date: string, opts?: { override?: boolean }) => Promise<{ ok: true } | { ok: false; state: LockState }>;
-  /** Report how the booking request ended. "rejected" frees the date. */
+  /** Report how the booking request ended. "rejected" puts back whatever was there before. */
   settle: (date: string, outcome: "booked" | "uncertain" | "rejected") => Promise<void>;
 }
 
@@ -44,10 +48,17 @@ function readMemory(key: string): string | null {
   return entry.value;
 }
 
+function stateOf(value: string): LockState {
+  const state = value.split(":")[0];
+  return state === "booked" || state === "uncertain" ? state : "held";
+}
+
 export function bookingLock(accountKey: string): BookingLock {
   const owner = randomUUID();
   const keyFor = (date: string) => `wolfepack:book-lock:${accountKey}:${date}`;
   const held = `held:${owner}`;
+  /** What an override replaced, so a refusal does not erase an unresolved earlier attempt. */
+  const replaced = new Map<string, string>();
 
   const read = async (key: string): Promise<string | null> => {
     const r = getRedis();
@@ -64,16 +75,29 @@ export function bookingLock(accountKey: string): BookingLock {
     return true;
   };
 
+  const swap = async (key: string, expected: string, next?: string): Promise<boolean> => {
+    const ttl = next ? SECONDS[stateOf(next)] : 0;
+    const r = getRedis();
+    if (r) return Number(await r.eval(COMPARE_AND_SWAP, [key], next ? [expected, next, String(ttl)] : [expected])) === 1;
+    if (readMemory(key) !== expected) return false;
+    if (next) memory.set(key, { value: next, expiresAt: Date.now() + ttl * 1000 });
+    else memory.delete(key);
+    return true;
+  };
+
   return {
     async acquire(date, { override = false } = {}) {
       const key = keyFor(date);
       try {
         if (await write(key, held, HELD_SECONDS, true)) return { ok: true };
-        const state = String((await read(key)) ?? "held").split(":")[0];
-        const known: LockState = state === "booked" || state === "uncertain" ? state : "held";
+        const current = String((await read(key)) ?? "held");
+        const state = stateOf(current);
         // Only a person who has been asked may book over a finished attempt, and nobody over one in flight.
-        if (override && known !== "held" && (await write(key, held, HELD_SECONDS))) return { ok: true };
-        return { ok: false, state: known };
+        if (override && state !== "held" && (await swap(key, current, held))) {
+          replaced.set(date, current);
+          return { ok: true };
+        }
+        return { ok: false, state };
       } catch (err) {
         console.error("[BookingLock] storage error:", err instanceof Error ? err.message : err);
         return { ok: false, state: "held" };
@@ -83,12 +107,11 @@ export function bookingLock(accountKey: string): BookingLock {
       const key = keyFor(date);
       try {
         if (outcome === "rejected") {
-          const r = getRedis();
-          if (r) await r.eval(RELEASE_IF_OWNER, [key], [held]);
-          else if (readMemory(key) === held) memory.delete(key);
+          await swap(key, held, replaced.get(date));
         } else {
-          await write(key, `${outcome}:${owner}`, outcome === "booked" ? BOOKED_SECONDS : UNCERTAIN_SECONDS);
+          await write(key, `${outcome}:${owner}`, SECONDS[outcome]);
         }
+        replaced.delete(date);
       } catch (err) {
         // The "held" entry stays until it expires, which errs on the safe side.
         console.error("[BookingLock] could not record outcome:", err instanceof Error ? err.message : err);

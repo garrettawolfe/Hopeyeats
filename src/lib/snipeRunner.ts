@@ -98,6 +98,7 @@ const POLL_PAUSE_MS = 300;
 /** New dates go in the first seconds; after that, ease off so Resy does not start refusing. */
 const FAST_PHASE_MS = 20_000;
 const SLOW_POLL_PAUSE_MS = 1500;
+const BUSY_DATE_RETRY_MS = 1000;
 const STAGGER_MS = 150;
 const MAX_DETAILS_PER_ROUND = 3;
 const ABORT_CHECK_EVERY_MS = 5000;
@@ -190,6 +191,8 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
   const failedTokens = new Set<string>();
   let unreadableRounds = 0;
   let dateBusy: string | null = null;
+  /** dates another booking holds → when to try them again, so they do not crowd out free dates */
+  const busyUntil = new Map<string, number>();
   let lastAbortCheck = deps.now();
 
   while (deps.now() < params.deadlineMs) {
@@ -242,7 +245,7 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
       candidates.map((c) => ({ ...c, time: c.slot.time })),
       params.preferredTimes,
       params.timeRadius,
-    ).filter((c) => conflictsWith(c.target.resyVenueId, c.date, c.slot.time) === null);
+    ).filter((c) => conflictsWith(c.target.resyVenueId, c.date, c.slot.time) === null && deps.now() >= (busyUntil.get(c.date) ?? 0));
     counts.slotsAcceptable += ranked.length;
 
     if (ranked.length > 0) {
@@ -287,6 +290,7 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
         if (!(await deps.claimDate(c.date))) {
           // Another booking for this evening is in flight. It may yet be refused, so keep polling.
           dateBusy = c.date;
+          busyUntil.set(c.date, deps.now() + BUSY_DATE_RETRY_MS);
           continue;
         }
 
@@ -355,7 +359,7 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
 
   const elapsedMs = deps.now() - startedAt;
   if (dateBusy) {
-    return finish({ summary: `No booking — another booking for ${dateBusy} on this Resy account was in progress or never got a clear answer. Check Resy.` });
+    return finish({ summary: `No booking — another booking for ${dateBusy} on this Resy account was in progress, was just made, or never got a clear answer. Check Resy.` });
   }
   if (unreadableRounds > 0) {
     return finish({ summary: `No booking — tables appeared, but your existing reservations could not be read just before booking (${unreadableRounds} time${unreadableRounds === 1 ? "" : "s"}), so nothing was booked.` });

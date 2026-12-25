@@ -29,10 +29,13 @@ export class FakeKV implements KV {
     }
     return n;
   }
-  /** Supports the one script the app uses: delete the key if it still holds the given value. */
+  /** Supports the one script the app uses: compare, then replace or delete. */
   async eval(_script: string, keys: string[], args: string[]): Promise<unknown> {
     await this.tick();
-    return this.strings.get(keys[0]) === args[0] && this.strings.delete(keys[0]) ? 1 : 0;
+    if (this.strings.get(keys[0]) !== args[0]) return 0;
+    if (args[1]) this.strings.set(keys[0], args[1]);
+    else this.strings.delete(keys[0]);
+    return 1;
   }
   async hget<T>(key: string, field: string): Promise<T | null> {
     await this.tick();

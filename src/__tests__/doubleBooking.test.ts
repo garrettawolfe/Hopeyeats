@@ -103,13 +103,13 @@ const tap = async (r: typeof A, extra: Record<string, unknown> = {}) => {
   }));
   return { status: res.status, body: await res.json() };
 };
-const autoBook = async (r: typeof A) => {
+const autoBook = async (r: typeof A, signal?: AbortSignal) => {
   const { POST } = await import("../app/api/resy-monitor/route");
   const res = await POST(new Request("https://app.example.com/api/resy-monitor", {
-    method: "POST", headers: headers(),
+    method: "POST", headers: headers(), signal,
     body: JSON.stringify({ authToken: "tokA", clientId: `c-${r.id}-${Math.random()}`, restaurantIds: [r.id], autoBookIds: [r.id], partySize: 2, autoBookFilters: { preferredDays: ["friday"], dayTimeWindows: { friday: { start: "18:00", end: "21:00" } }, blackoutDates: [] } }),
   }));
-  return res.text();
+  return res.text().catch(() => "");
 };
 
 describe("one evening, one booking — whichever paths race", () => {
@@ -144,6 +144,38 @@ describe("one evening, one booking — whichever paths race", () => {
     expect(booked).toHaveLength(1);
     expect(results.filter((r) => r.booked)).toHaveLength(1);
   }, 20_000);
+
+  it("a refused override does not erase an earlier unclear attempt", async () => {
+    let n = 0;
+    bookReply = () => (++n === 1 ? json({}, 502) : n === 2 ? json({ message: "taken" }, 412) : null);
+    expect((await tap(A)).status).toBe(502);
+    expect((await tap(B, { skipConflictCheck: true })).status).toBe(422);
+    await autoBook(B);
+    expect(n).toBe(2);
+  }, 20_000);
+
+  it("auto-book does nothing for a page closed while its poll was queued", async () => {
+    detailsDelay = 600;
+    const first = autoBook(A);
+    await vi.waitFor(() => expect(reservationReads).toBeGreaterThan(0), { timeout: 8000 });
+    onRoster = [];
+    const page = new AbortController();
+    const queued = autoBook(B, page.signal).catch(() => "");
+    await wait(100);
+    page.abort();
+    await Promise.all([first, queued]);
+    await wait(1500);
+    expect(booked).toHaveLength(1);
+    expect(booked[0]).toContain(`|${A.resyVenueId}|`);
+  }, 20_000);
+
+  it("two people overriding at once cannot both book", async () => {
+    const [one, two] = [bookingLock("acct"), bookingLock("acct")];
+    await one.acquire(DATE);
+    await one.settle(DATE, "uncertain");
+    const both = await Promise.all([one.acquire(DATE, { override: true }), two.acquire(DATE, { override: true })]);
+    expect(both.filter((r) => r.ok)).toHaveLength(1);
+  });
 
   it("an unclear answer blocks unattended booking for that evening afterwards", async () => {
     bookReply = (n) => (n === 1 ? json({}, 502) : null);

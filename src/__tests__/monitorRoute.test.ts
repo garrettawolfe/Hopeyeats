@@ -114,6 +114,7 @@ describe("POST /api/resy-monitor — honest check status", () => {
 
     // Recovery with the same table: it must NOT be announced as new (the old bug).
     fetchVenueCalendar.mockResolvedValue(calendarWith([FRIDAY]));
+    _resetResyPace(); // the pause has run out
     const recovered = await poll({ notifications: { ntfy: { enabled: true, topic: "t" } } }, client);
     expect(recovered.result).toMatchObject({ status: "ok" });
     expect(recovered.result!.newSlots).toHaveLength(0);
