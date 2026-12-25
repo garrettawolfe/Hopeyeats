@@ -1,0 +1,408 @@
+/**
+ * Resy drop-time Worker (Cloudflare).
+ *
+ * Every minute a cron trigger checks whether any configured restaurant's
+ * booking window is opening right now (New York time). If so it polls Resy for
+ * that restaurant's newly released date and books ONE table inside the user's
+ * time window for that weekday.
+ *
+ * It refuses to act rather than guess:
+ *  - no RELAY_SECRET set            → every HTTP endpoint answers 503
+ *  - unknown drop time / advance    → restaurant is skipped (never "10:00 / 28 days")
+ *  - no time window for that day    → nothing is booked (never "first slot")
+ *  - reservations cannot be read    → nothing is booked (cannot rule out a double booking)
+ *  - a booking's outcome is unclear → stop, mark the date, tell the user to check Resy
+ *
+ * Endpoints (all require the X-API-Key header to equal the RELAY_SECRET secret):
+ *   POST /config  — store auth token + preferences + restaurant list
+ *   GET  /status  — configuration summary and recent log (no secrets, no ntfy topic)
+ *
+ * Setup: see README.md. The Worker entry point is worker.js; this file holds
+ * the handlers so tests can import them.
+ */
+
+import {
+  DROP_WINDOW_MINUTES,
+  addDays,
+  bookingConflict,
+  dropDate,
+  inDropWindow,
+  nyMinutes,
+  parseReservations,
+  planPolling,
+  rankSlotsInWindow,
+  safeEqual,
+  validateRestaurant,
+  windowForDate,
+} from "./lib.js";
+
+const RESY_API_BASE = "https://api.resy.com";
+// Public key embedded in Resy's own web app.
+const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
+const SNIPE_DURATION_MS = 25000;
+const DEFAULT_SUBREQUEST_BUDGET = 45; // Workers Free allows 50 subrequests per invocation
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ─── Resy API ─────────────────────────────────────────────────────────────────
+
+function resyHeaders(authToken, { booking = false, json = false } = {}) {
+  const origin = booking ? "https://widgets.resy.com" : "https://resy.com";
+  return {
+    Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
+    "X-Resy-Auth-Token": authToken,
+    "X-Resy-Universal-Auth": authToken,
+    Accept: "application/json",
+    "Content-Type": json ? "application/json" : "application/x-www-form-urlencoded",
+    Origin: origin,
+    Referer: `${origin}/`,
+    "X-Origin": origin,
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Cache-Control": "no-cache",
+  };
+}
+
+/** → { ok: true, slots } | { ok: false, status } */
+async function findSlots(venueId, date, partySize, authToken) {
+  try {
+    const res = await fetch(`${RESY_API_BASE}/4/find`, {
+      method: "POST",
+      headers: resyHeaders(authToken, { json: true }),
+      body: JSON.stringify({ venue_id: venueId, day: date, party_size: partySize, lat: 0, long: 0 }),
+    });
+    if (!res.ok) return { ok: false, status: res.status };
+    const data = await res.json();
+    const raw = data?.results?.venues?.[0]?.slots ?? [];
+    const slots = raw
+      // exclusive.id != 0 marks member-only inventory the account may not be able to book
+      .filter((s) => (s.exclusive?.id ?? 0) === 0)
+      .map((s) => ({
+        configToken: s.config?.token,
+        date: (s.date?.start ?? "").split(" ")[0],
+        time: ((s.date?.start ?? "").split(" ")[1] ?? "").slice(0, 5),
+      }))
+      // Only ever consider slots for exactly the date we asked about.
+      .filter((s) => s.configToken && s.time && s.date === date);
+    return { ok: true, slots };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+async function getBookToken(configToken, date, partySize, authToken) {
+  try {
+    // /3/details takes JSON (a form-encoded body is answered with 415).
+    const res = await fetch(`${RESY_API_BASE}/3/details`, {
+      method: "POST",
+      headers: resyHeaders(authToken, { booking: true, json: true }),
+      body: JSON.stringify({ config_id: configToken, day: date, party_size: partySize }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.book_token?.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** → { outcome: "booked", id } | { outcome: "rejected", status } | { outcome: "unknown", status } */
+async function bookSlot(bookToken, paymentMethodId, authToken) {
+  try {
+    const res = await fetch(`${RESY_API_BASE}/3/book`, {
+      method: "POST",
+      headers: resyHeaders(authToken, { booking: true }),
+      body: new URLSearchParams({
+        book_token: bookToken,
+        struct_payment_method: JSON.stringify({ id: paymentMethodId }),
+        source_id: "resy.com-venue-details",
+      }).toString(),
+    });
+    if (res.status >= 500) return { outcome: "unknown", status: res.status };
+    if (!res.ok) return { outcome: "rejected", status: res.status };
+    const data = await res.json().catch(() => null);
+    const id = data?.resy_token ?? data?.reservation_id;
+    return id ? { outcome: "booked", id: String(id) } : { outcome: "unknown", status: res.status };
+  } catch {
+    return { outcome: "unknown", status: 0 };
+  }
+}
+
+/** → { known: true, reservations } | { known: false } */
+async function fetchReservations(authToken) {
+  try {
+    const res = await fetch(`${RESY_API_BASE}/3/user/reservations`, { headers: resyHeaders(authToken) });
+    if (!res.ok) return { known: false, status: res.status };
+    return { known: true, reservations: parseReservations(await res.json()) };
+  } catch {
+    return { known: false, status: 0 };
+  }
+}
+
+// ─── Snipe ────────────────────────────────────────────────────────────────────
+
+/**
+ * Poll one restaurant's newly opened date and book at most one table.
+ * `shared.taken` is the account's reservations plus anything booked by sibling
+ * snipes in this same invocation; it is updated synchronously before the
+ * booking request goes out so two snipes can never both take the same evening.
+ */
+async function snipe({ restaurant, targetDate, window, authToken, paymentMethodId, plan, shared }) {
+  const base = { restaurantName: restaurant.name, venueId: restaurant.resyVenueId, date: targetDate, partySize: restaurant.partySize };
+  let polls = 0, refused = 0, seen = 0, inWindow = 0;
+
+  for (let i = 0; i < plan.pollsEach; i++) {
+    // Keep enough budget in hand to finish a hold + booking once a table shows up.
+    if (shared.budgetLeft < 3) break;
+    shared.budgetLeft--;
+    polls++;
+    const found = await findSlots(restaurant.resyVenueId, targetDate, restaurant.partySize, authToken);
+    if (!found.ok) {
+      refused++;
+    } else {
+      seen += found.slots.length;
+      const ranked = rankSlotsInWindow(found.slots, window);
+      inWindow += ranked.length;
+
+      for (const slot of ranked.slice(0, 2)) {
+        const conflict = bookingConflict(shared.taken, restaurant.resyVenueId, targetDate, slot.time);
+        if (conflict) return { ...base, success: false, polls, reason: `skipped — ${conflict}` };
+
+        if (shared.budgetLeft < 2) break;
+        shared.budgetLeft--;
+        const bookToken = await getBookToken(slot.configToken, targetDate, restaurant.partySize, authToken);
+        if (!bookToken) continue;
+        shared.budgetLeft--;
+
+        // Check again and reserve the evening in memory in one synchronous step,
+        // BEFORE the request leaves: a sibling snipe may have taken it while we
+        // were waiting for the book token.
+        const lateConflict = bookingConflict(shared.taken, restaurant.resyVenueId, targetDate, slot.time);
+        if (lateConflict) return { ...base, success: false, polls, reason: `skipped — ${lateConflict}` };
+        const hold = { venueId: restaurant.resyVenueId, date: targetDate, time: slot.time };
+        shared.taken.push(hold);
+        const result = await bookSlot(bookToken, paymentMethodId, authToken);
+
+        if (result.outcome === "booked") {
+          return { ...base, success: true, time: slot.time, polls, rsvpId: result.id };
+        }
+        if (result.outcome === "unknown") {
+          // Leave the hold in place: we must assume it may have gone through.
+          return { ...base, success: false, uncertain: true, time: slot.time, polls, reason: `booking request for ${slot.time} got no clear answer (HTTP ${result.status}) — check Resy` };
+        }
+        shared.taken.splice(shared.taken.indexOf(hold), 1); // definitely not booked
+      }
+    }
+    if (i < plan.pollsEach - 1) await sleep(plan.intervalMs);
+  }
+
+  const reason = polls === 0
+    ? "no subrequest budget left to poll"
+    : refused === polls
+    ? `every availability check was refused or failed (${refused}) — no tables were ever seen`
+    : seen === 0
+      ? `no tables appeared in ${polls} polls`
+      : inWindow === 0
+        ? `tables appeared but none inside your time window`
+        : `matching tables appeared but were taken first`;
+  return { ...base, success: false, polls, reason };
+}
+
+// ─── Notifications & log ──────────────────────────────────────────────────────
+
+async function notify(ntfyTopic, result) {
+  if (!ntfyTopic || !/^[A-Za-z0-9_-]{1,64}$/.test(ntfyTopic)) return;
+  const title = result.success ? `Booked: ${result.restaurantName}` : result.uncertain ? `Check Resy: ${result.restaurantName}` : `No booking: ${result.restaurantName}`;
+  const body = result.success
+    ? `${result.date} at ${result.time} for ${result.partySize}`
+    : `${result.date}: ${result.reason}`;
+  try {
+    await fetch(`https://ntfy.sh/${ntfyTopic}`, {
+      method: "POST",
+      headers: {
+        Title: title.replace(/[^\x20-\x7e]/g, ""),
+        Priority: result.success || result.uncertain ? "urgent" : "low",
+        Tags: result.success ? "tada" : result.uncertain ? "warning" : "x",
+      },
+      body,
+    });
+  } catch { /* non-fatal */ }
+}
+
+async function appendLog(env, entries) {
+  if (entries.length === 0) return;
+  try {
+    const raw = await env.RESY_KV.get("log");
+    const log = raw ? JSON.parse(raw) : [];
+    const ts = new Date().toISOString();
+    await env.RESY_KV.put("log", JSON.stringify([...entries.map((e) => ({ ...e, ts })), ...log].slice(0, 50)));
+  } catch { /* non-fatal */ }
+}
+
+// ─── Cron ─────────────────────────────────────────────────────────────────────
+
+async function handleCron(env, now = new Date()) {
+  const raw = await env.RESY_KV.get("config").catch(() => null);
+  if (!raw) return;
+  let config;
+  try { config = JSON.parse(raw); } catch { return; }
+  const { authToken, paymentMethodId, ntfyTopic, prefs, restaurants = [] } = config;
+  if (!authToken || !paymentMethodId) return;
+
+  const nowMinutes = nyMinutes(now);
+  const due = [];
+  const logEntries = [];
+
+  for (const entry of restaurants) {
+    const v = validateRestaurant(entry);
+    if (!v.ok || !v.restaurant.enabled) continue;
+    const restaurant = v.restaurant;
+    if (!inDropWindow(nowMinutes, restaurant.dropMinutes)) continue;
+
+    const targetDate = addDays(dropDate(now, restaurant.dropMinutes), restaurant.advanceDays);
+    const doneKey = `done:${restaurant.resyVenueId}:${targetDate}`;
+    if (await env.RESY_KV.get(doneKey).catch(() => null)) continue;
+
+    const window = windowForDate(targetDate, prefs);
+    if (!window) {
+      // Not a day/time the user wants: record once, book nothing.
+      await env.RESY_KV.put(doneKey, "skipped", { expirationTtl: 86400 * 3 }).catch(() => {});
+      logEntries.push({ type: "skipped", restaurantName: restaurant.name, date: targetDate, reason: "not a preferred day, blacked out, or no time window set for that weekday" });
+      continue;
+    }
+    due.push({ restaurant, targetDate, window, doneKey });
+  }
+
+  if (due.length === 0) {
+    await appendLog(env, logEntries);
+    return;
+  }
+
+  // Source of truth for "do I already have this?" is Resy, not our own KV.
+  const lookup = await fetchReservations(authToken);
+  if (!lookup.known) {
+    for (const d of due) {
+      logEntries.push({ type: "snipe_failed", restaurantName: d.restaurant.name, date: d.targetDate, reason: `existing reservations could not be read (HTTP ${lookup.status}) — not booking blind` });
+    }
+    await appendLog(env, logEntries);
+    return;
+  }
+
+  const budget = Number(env.SUBREQUEST_BUDGET) > 0 ? Number(env.SUBREQUEST_BUDGET) : DEFAULT_SUBREQUEST_BUDGET;
+  const plan = planPolling(due.length, budget, SNIPE_DURATION_MS);
+  const shared = { taken: [...lookup.reservations], budgetLeft: budget - 1 /* reservations lookup */ - 1 /* ntfy */ };
+
+  const results = await Promise.all(due.map(async (d) => {
+    const pre = shared.taken.find((r) => r.venueId === d.restaurant.resyVenueId && r.date === d.targetDate);
+    if (pre) {
+      await env.RESY_KV.put(d.doneKey, "already-booked", { expirationTtl: 86400 * 90 }).catch(() => {});
+      return null;
+    }
+    if (plan.pollsEach === 0) {
+      return { d, result: { restaurantName: d.restaurant.name, date: d.targetDate, success: false, reason: `too many restaurants drop at once for this Worker's subrequest budget (${budget})` } };
+    }
+    const result = await snipe({ ...d, authToken, paymentMethodId, plan, shared });
+    return { d, result };
+  }));
+
+  for (const item of results) {
+    if (!item) continue;
+    const { d, result } = item;
+    if (result.success || result.uncertain) {
+      // Never try this venue+date again, including when the outcome is unknown.
+      await env.RESY_KV.put(d.doneKey, result.success ? "booked" : "uncertain", { expirationTtl: 86400 * 90 }).catch(() => {});
+    }
+    logEntries.push({ type: result.success ? "booked" : result.uncertain ? "uncertain" : "snipe_failed", ...result });
+    // One push per drop: on success/uncertain immediately, on failure only on the last minute of the window.
+    const lastTick = !inDropWindow(nyMinutes(now) + 1, d.restaurant.dropMinutes, DROP_WINDOW_MINUTES);
+    if (result.success || result.uncertain || lastTick) await notify(ntfyTopic, result);
+  }
+  await appendLog(env, logEntries);
+}
+
+// ─── HTTP ─────────────────────────────────────────────────────────────────────
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+function sanitizePrefs(input) {
+  const p = input && typeof input === "object" ? input : {};
+  const days = Array.isArray(p.preferredDays) ? p.preferredDays.filter((d) => typeof d === "string").slice(0, 7) : [];
+  const windows = {};
+  if (p.dayTimeWindows && typeof p.dayTimeWindows === "object") {
+    for (const [day, w] of Object.entries(p.dayTimeWindows)) {
+      if (w && typeof w.start === "string" && typeof w.end === "string") windows[day] = { start: w.start, end: w.end };
+    }
+  }
+  const blackout = Array.isArray(p.blackoutDates) ? p.blackoutDates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).slice(0, 200) : [];
+  return { preferredDays: days, dayTimeWindows: windows, blackoutDates: blackout };
+}
+
+async function handleFetch(request, env) {
+  const url = new URL(request.url);
+
+  // Fail closed: without a configured secret nothing is served.
+  if (!env.RELAY_SECRET) {
+    return json({ error: "Worker is not configured: set the RELAY_SECRET secret (npx wrangler secret put RELAY_SECRET)." }, 503);
+  }
+  if (!safeEqual(request.headers.get("X-API-Key") ?? "", env.RELAY_SECRET)) {
+    return json({ error: "Unauthorized" }, 401);
+  }
+
+  if (url.pathname === "/config" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    if (!body) return json({ error: "Invalid JSON" }, 400);
+    if (typeof body.authToken !== "string" || !body.authToken) return json({ error: "authToken required" }, 400);
+    if (!Number.isInteger(body.paymentMethodId) || body.paymentMethodId <= 0) return json({ error: "paymentMethodId required" }, 400);
+
+    const accepted = [];
+    const rejected = [];
+    for (const r of Array.isArray(body.restaurants) ? body.restaurants.slice(0, 40) : []) {
+      const v = validateRestaurant(r);
+      if (v.ok) accepted.push({ ...v.restaurant, dropMinutes: undefined });
+      else rejected.push({ id: r?.id ?? null, name: r?.name ?? null, reason: v.reason });
+    }
+
+    await env.RESY_KV.put("config", JSON.stringify({
+      authToken: body.authToken,
+      paymentMethodId: body.paymentMethodId,
+      ntfyTopic: typeof body.ntfyTopic === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(body.ntfyTopic) ? body.ntfyTopic : null,
+      prefs: sanitizePrefs(body.prefs),
+      restaurants: accepted,
+      updatedAt: new Date().toISOString(),
+    }));
+    return json({ ok: true, restaurantCount: accepted.length, rejected });
+  }
+
+  if (url.pathname === "/config" && request.method === "DELETE") {
+    await env.RESY_KV.delete("config");
+    return json({ ok: true });
+  }
+
+  if (url.pathname === "/status" && request.method === "GET") {
+    const raw = await env.RESY_KV.get("config").catch(() => null);
+    if (!raw) return json({ configured: false });
+    const { authToken, paymentMethodId, ntfyTopic, prefs, restaurants = [], updatedAt } = JSON.parse(raw);
+    const logRaw = await env.RESY_KV.get("log").catch(() => null);
+    return json({
+      configured: true,
+      hasAuth: Boolean(authToken),
+      hasPayment: Boolean(paymentMethodId),
+      hasNtfy: Boolean(ntfyTopic),
+      preferredDays: prefs?.preferredDays ?? [],
+      updatedAt,
+      restaurants: restaurants.map((r) => ({
+        id: r.id, name: r.name, enabled: r.enabled, dropTime: r.dropTime, advanceDays: r.advanceDays, partySize: r.partySize,
+      })),
+      recentLog: (logRaw ? JSON.parse(logRaw) : []).slice(0, 15),
+    });
+  }
+
+  return json({ error: "Not found" }, 404);
+}
+
+export { handleCron, handleFetch };

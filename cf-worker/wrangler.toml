@@ -1,22 +1,23 @@
 name = "resy-sniper"
 main = "worker.js"
-compatibility_date = "2024-01-01"
+compatibility_date = "2024-09-23"
 
-# KV namespace — run: npx wrangler kv namespace create RESY_KV
-# Then replace the placeholder id below with the real one from the output
+# KV namespace holding the synced config, the "done" markers and the log.
 [[kv_namespaces]]
 binding = "RESY_KV"
-id = "90e634879f954ab2a43e6a9041fae067"
+id = "35aad63c7eae4a75a1914e99c8ea1750"
 
-# Cron: fire every minute — snipe logic only runs at the matching drop time
+# Fires every minute; the Worker only acts inside a restaurant's drop window.
 [triggers]
 crons = ["* * * * *"]
 
-# Secrets (set via CLI, never stored in this file):
-#   npx wrangler secret put RELAY_SECRET
-#   Value: any strong random string, e.g. openssl rand -hex 32
-#   Also add this value as RESY_RELAY_SECRET in Vercel env vars.
-#
-# Vercel env vars to add after deploy:
-#   RESY_RELAY_URL = https://resy-sniper.<your-subdomain>.workers.dev
-#   RESY_RELAY_SECRET = same value as RELAY_SECRET above
+# Workers Free allows 50 outbound requests per invocation. On a paid plan you can
+# raise this so several restaurants dropping at the same minute are polled faster.
+[vars]
+SUBREQUEST_BUDGET = "45"
+
+# Secret (never in this file):
+#   npx wrangler secret put RELAY_SECRET      # e.g. the output of: openssl rand -hex 32
+# The same value must be set as RESY_RELAY_SECRET on the HopeYeats server, and
+# the Worker's URL as RESY_RELAY_URL. Until RELAY_SECRET is set the Worker
+# answers every request with 503.
