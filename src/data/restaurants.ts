@@ -29,6 +29,7 @@ export interface Restaurant {
   menuUrl: string | null;
   mapsUrl: string | null;
   openTableSlug: string | null;
+  openTableRid: number | null; // numeric OpenTable restaurant ID for availability API
   sevenRoomsVenueId: string | null;
 }
 
@@ -67,6 +68,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=LArtusi+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -105,6 +107,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Via+Carota+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -142,6 +145,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Ambassadors+Clubhouse+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -178,6 +182,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Potluck+Club+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -214,6 +219,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Cervos+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -250,6 +256,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Misi+Williamsburg+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -286,6 +293,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Bungalow+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -322,6 +330,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=4+Charles+Prime+Rib+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -358,6 +367,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Raouls+SoHo+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -394,6 +404,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Jeju+Noodle+Bar+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -431,6 +442,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=The+Corner+Store+SoHo+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -468,6 +480,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Lilia+Williamsburg+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -504,6 +517,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Claud+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -540,6 +554,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Laser+Wolf+Williamsburg+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -576,6 +591,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=The+Mulberry+Nolita+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -613,6 +629,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Mission+Chinese+Food+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -649,6 +666,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Carbone+Greenwich+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -685,6 +703,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Cote+Korean+Steakhouse+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -721,6 +740,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Coqodaq+Flatiron+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -757,6 +777,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Kisa+Lower+East+Side+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -793,6 +814,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Four+Horsemen+Williamsburg+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -829,6 +851,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Torrisi+Nolita+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -865,6 +888,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=The+Nines+NoHo+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -901,6 +925,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Pastis+Meatpacking+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -937,6 +962,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Bistrot+Ha+Lower+East+Side+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -973,6 +999,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Has+Snack+Bar+Lower+East+Side+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1009,6 +1036,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Smithereens+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1045,6 +1073,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Schmuck+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1081,6 +1110,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Bridges+Chinatown+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1117,6 +1147,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Lei+Chinatown+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1153,6 +1184,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Konban+Chelsea+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1190,6 +1222,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Waverly+Inn+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1227,6 +1260,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=The+Commerce+Inn+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1263,6 +1297,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Cleo+621+Hudson+St+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   // ── New Resy Restaurants ───────────────────────────────────────────────────
@@ -1298,6 +1333,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Strakers+59+Grand+St+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1332,6 +1368,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Iara+205+Allen+St+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1366,6 +1403,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Somssi+Greenwich+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1400,6 +1438,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Romy+SoHo+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1434,6 +1473,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Dandelion+West+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1468,6 +1508,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Tins+Lower+East+Side+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1502,6 +1543,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Umeko+West+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   // ── OpenTable Restaurants ──────────────────────────────────────────────────
@@ -1537,6 +1579,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Don+Angie+NYC",
     openTableSlug: "don-angie-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1571,6 +1614,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Graciela+Upper+West+Side+NYC",
     openTableSlug: "graciela-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1605,6 +1649,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Una+Pizza+Napoletana+NYC",
     openTableSlug: "una-pizza-napoletana-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1639,6 +1684,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Bond+St+Restaurant+NYC",
     openTableSlug: "bond-st-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1673,6 +1719,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Faux+Lower+East+Side+NYC",
     openTableSlug: "faux-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1707,6 +1754,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=La+Noxe+East+Village+NYC",
     openTableSlug: "la-noxe-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   {
@@ -1741,6 +1789,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Sappeisan+Midtown+NYC",
     openTableSlug: "sappeisan-new-york",
+    openTableRid: null,
     sevenRoomsVenueId: null,
   },
   // ── SevenRooms / DoorDash Restaurants ─────────────────────────────────────
@@ -1776,6 +1825,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Tokyo+Record+Bar+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: "tokyorecordbar",
   },
   {
@@ -1810,6 +1860,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Pearlbox+Nolita+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: "pearlbox",
   },
   {
@@ -1844,6 +1895,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Jeans+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: "jeansrestaurant",
   },
   {
@@ -1878,6 +1930,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Oresh+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: "oresh",
   },
   {
@@ -1912,6 +1965,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Pizza+Studio+Tamaki+East+Village+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: "pizzastudiotamaki",
   },
   {
@@ -1946,6 +2000,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=The+Eighty+Six+Lower+East+Side+NYC",
     openTableSlug: null,
+    openTableRid: null,
     sevenRoomsVenueId: "theeightysix",
   },
 ];

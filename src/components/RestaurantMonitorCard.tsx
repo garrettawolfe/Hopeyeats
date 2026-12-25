@@ -24,9 +24,16 @@ interface BookingFailure {
   timestamp: string;
 }
 
+interface ExternalSlot {
+  date: string;
+  time: string;
+  partySize: number;
+}
+
 interface Props {
   restaurant: Restaurant;
   slots: AvailabilitySlot[];
+  externalSlots?: ExternalSlot[];
   newSlotIds: Set<string>;
   isMonitored: boolean;
   autoBookEnabled: boolean;
@@ -43,6 +50,7 @@ interface Props {
 export default function RestaurantMonitorCard({
   restaurant,
   slots,
+  externalSlots = [],
   newSlotIds,
   isMonitored,
   autoBookEnabled,
@@ -55,7 +63,10 @@ export default function RestaurantMonitorCard({
   partySize = 2,
   lastBookingFailure,
 }: Props) {
-  const hasSlots = slots.length > 0;
+  const isExternal = restaurant.reservationMethod === "opentable" || restaurant.reservationMethod === "sevenrooms";
+  const platformLabel = restaurant.reservationMethod === "opentable" ? "OpenTable" : restaurant.reservationMethod === "sevenrooms" ? "SevenRooms" : null;
+  const platformColor = restaurant.reservationMethod === "opentable" ? "text-red-600 bg-red-50 border-red-200" : "text-purple-600 bg-purple-50 border-purple-200";
+  const hasSlots = isExternal ? externalSlots.length > 0 : slots.length > 0;
   const newCount = slots.filter((s) => newSlotIds.has(s.id)).length;
 
   return (
@@ -76,6 +87,11 @@ export default function RestaurantMonitorCard({
               <h3 className="text-sm sm:text-base font-semibold text-charcoal truncate">
                 {restaurant.name}
               </h3>
+              {platformLabel && (
+                <span className={`shrink-0 text-[9px] font-bold border px-1.5 py-0.5 rounded ${platformColor}`}>
+                  {platformLabel}
+                </span>
+              )}
               {newCount > 0 && (
                 <span className="shrink-0 text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded-full animate-pulse">
                   +{newCount} NEW
@@ -154,8 +170,60 @@ export default function RestaurantMonitorCard({
         </div>
       </div>
 
-      {/* Slots */}
-      {hasSlots && (
+      {/* External platform slots (OpenTable / SevenRooms) */}
+      {isExternal && externalSlots.length > 0 && (
+        <div className="border-t border-stone-100 px-3 sm:px-5 py-3 bg-stone-50/50">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-medium text-emerald-700">
+              {externalSlots.length} slot{externalSlots.length !== 1 ? "s" : ""} across{" "}
+              {new Set(externalSlots.map((s) => s.date)).size} date{new Set(externalSlots.map((s) => s.date)).size !== 1 ? "s" : ""}
+            </span>
+            <span className={`text-[10px] font-medium border px-1.5 py-0.5 rounded ${platformColor}`}>
+              Book on {platformLabel}
+            </span>
+          </div>
+          <div className="space-y-2 max-h-64 overflow-y-auto">
+            {(() => {
+              const byDate = new Map<string, typeof externalSlots>();
+              for (const slot of externalSlots) {
+                const existing = byDate.get(slot.date) ?? [];
+                existing.push(slot);
+                byDate.set(slot.date, existing);
+              }
+              const sortedDates = [...byDate.keys()].sort();
+              const bookUrl = restaurant.reservationMethod === "opentable"
+                ? `https://www.opentable.com/${restaurant.openTableSlug}`
+                : `https://www.sevenrooms.com/reservations/${restaurant.sevenRoomsVenueId}`;
+              return sortedDates.map((date) => {
+                const dateSlots = byDate.get(date)!;
+                return (
+                  <div key={date}>
+                    <p className="text-[10px] font-semibold text-stone-500 uppercase tracking-wide mb-1">
+                      {formatDate(date)}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {dateSlots.map((slot, i) => (
+                        <a
+                          key={`${date}-${slot.time}-${i}`}
+                          href={`${bookUrl}?date=${date}&covers=${slot.partySize}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center px-2 py-1 rounded-md text-xs border bg-white border-stone-200 text-charcoal hover:bg-stone-50 hover:border-stone-300"
+                        >
+                          <span className="font-medium">{formatTime12(slot.time)}</span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Resy Slots */}
+      {!isExternal && hasSlots && (
         <div className="border-t border-stone-100 px-3 sm:px-5 py-3 bg-stone-50/50">
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-medium text-emerald-700">
@@ -247,7 +315,7 @@ export default function RestaurantMonitorCard({
       )}
 
       {/* #14: Auto-book explanation when not authenticated */}
-      {isMonitored && !isAuthenticated && (
+      {isMonitored && !isAuthenticated && !isExternal && (
         <div className="border-t border-amber-100 px-3 sm:px-5 py-2 bg-amber-50/30">
           <p className="text-[10px] text-amber-600">
             Connect your Resy account in Settings to enable auto-booking

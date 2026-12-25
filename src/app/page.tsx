@@ -27,8 +27,9 @@ import { makeTs } from "@/lib/logger";
 
 const resyRestaurants = restaurants.filter(
   (r) =>
-    r.resyUrl !== null &&
-    (r.reservationMethod === "resy" || r.reservationMethod === "both"),
+    (r.resyUrl !== null && (r.reservationMethod === "resy" || r.reservationMethod === "both")) ||
+    r.reservationMethod === "opentable" ||
+    r.reservationMethod === "sevenrooms",
 );
 
 interface BookingLog {
@@ -115,6 +116,7 @@ function HomeInner() {
   );
   const [latestResult, setLatestResult] = useState<MonitorPollResult | null>(null);
   const [allSlots, setAllSlots] = useState<Map<string, AvailabilitySlot[]>>(new Map());
+  const [externalSlots, setExternalSlots] = useState<Record<string, Array<{ date: string; time: string; partySize: number }>>>({});
   const [lastCheckedMap, setLastCheckedMap] = useState<Map<string, string>>(new Map());
   const [newSlotIds, setNewSlotIds] = useState<Set<string>>(new Set());
   const [pollCount, setPollCount] = useState(0);
@@ -258,9 +260,7 @@ function HomeInner() {
   const poll = useCallback(async () => {
     if (monitoredIds.size === 0) return;
     if (pollInFlight.current) return;
-    // Don't poll until user is authenticated with Resy
     const currentAuth = resyAuthRef.current;
-    if (!currentAuth?.authenticated) return;
     pollInFlight.current = true;
     setIsPolling(true);
     setScanProgress(null);
@@ -303,11 +303,17 @@ function HomeInner() {
         blackoutDates: currentSettings.blackoutDates,
       } : undefined;
 
+      // Only send Resy restaurant IDs to the Resy monitor
+      const resyOnlyIds = restaurantIds.filter((id) => {
+        const r = resyRestaurants.find((x) => x.id === id);
+        return r?.reservationMethod === "resy" || r?.reservationMethod === "both";
+      });
+
       const res = await fetch("/api/resy-monitor", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          restaurantIds,
+          restaurantIds: resyOnlyIds,
           dateLimits,
           partySize: currentSettings?.partySize ?? 4,
           resolveIds: true,
@@ -322,7 +328,9 @@ function HomeInner() {
 
       clearTimeout(timeout);
 
-      if (!res.ok || !res.body) return;
+      if (!res.ok || !res.body) {
+        // Resy failed — still run external platform polling below
+      } else {
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -482,6 +490,58 @@ function HomeInner() {
 
       // Auto-book now happens server-side (Option C — inline in monitor route)
       // Client just handles "booking" events from the NDJSON stream above
+      } // end else (Resy stream succeeded)
+
+      // Poll OpenTable and SevenRooms in parallel (no auth required)
+      const otIds = [...monitoredIds].filter((id) => {
+        const r = resyRestaurants.find((x) => x.id === id);
+        return r?.reservationMethod === "opentable";
+      });
+      const srIds = [...monitoredIds].filter((id) => {
+        const r = resyRestaurants.find((x) => x.id === id);
+        return r?.reservationMethod === "sevenrooms";
+      });
+
+      const fetchExternal = async (endpoint: string, ids: string[]) => {
+        if (ids.length === 0) return;
+        try {
+          const r = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ restaurantIds: ids, partySize: currentSettings?.partySize ?? 2, daysAhead: 14 }),
+          });
+          if (!r.ok || !r.body) return;
+          const rdr = r.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          while (true) {
+            const { done, value } = await rdr.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              try {
+                const ev = JSON.parse(line);
+                if (ev.type === "result" && ev.restaurantId) {
+                  setExternalSlots((prev) => ({ ...prev, [ev.restaurantId]: ev.slots ?? [] }));
+                  setLastCheckedMap((prevMap) => {
+                    const next = new Map(prevMap);
+                    next.set(ev.restaurantId, new Date().toISOString());
+                    return next;
+                  });
+                }
+              } catch { /* skip malformed */ }
+            }
+          }
+        } catch { /* non-critical */ }
+      };
+
+      await Promise.all([
+        fetchExternal("/api/opentable-monitor", otIds),
+        fetchExternal("/api/sevenrooms-monitor", srIds),
+      ]);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         addLog("warn", "poll", "Poll timed out — will retry next cycle");
@@ -715,8 +775,15 @@ function HomeInner() {
     [allSlots, settings],
   );
 
+  const getExternalSlots = useCallback(
+    (restaurantId: string) => externalSlots[restaurantId] ?? [],
+    [externalSlots],
+  );
+
   const filtered = resyRestaurants.filter((r) => {
-    const cnt = getFilteredSlots(r.id).length;
+    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms"
+      ? getExternalSlots(r.id).length
+      : getFilteredSlots(r.id).length;
     if (filterMode === "available" && cnt === 0) return false;
     if (filterMode === "monitored" && !monitoredIds.has(r.id)) return false;
     if (cityFilter !== "all" && r.city !== cityFilter) return false;
@@ -729,14 +796,20 @@ function HomeInner() {
   });
 
   const sorted = [...filtered].sort((a, b) => {
-    const aSlots = getFilteredSlots(a.id).length;
-    const bSlots = getFilteredSlots(b.id).length;
+    const aSlots = a.reservationMethod === "opentable" || a.reservationMethod === "sevenrooms"
+      ? getExternalSlots(a.id).length : getFilteredSlots(a.id).length;
+    const bSlots = b.reservationMethod === "opentable" || b.reservationMethod === "sevenrooms"
+      ? getExternalSlots(b.id).length : getFilteredSlots(b.id).length;
     if (aSlots > 0 && bSlots === 0) return -1;
     if (bSlots > 0 && aSlots === 0) return 1;
     return a.name.localeCompare(b.name);
   });
 
-  const totalSlots = resyRestaurants.reduce((sum, r) => sum + getFilteredSlots(r.id).length, 0);
+  const totalSlots = resyRestaurants.reduce((sum, r) => {
+    const cnt = r.reservationMethod === "opentable" || r.reservationMethod === "sevenrooms"
+      ? getExternalSlots(r.id).length : getFilteredSlots(r.id).length;
+    return sum + cnt;
+  }, 0);
   const totalNewSlots = newSlotIds.size;
   const isAdmin = loggedInUser?.toLowerCase() === "garrett";
 
@@ -1090,6 +1163,7 @@ function HomeInner() {
                 key={r.id}
                 restaurant={r}
                 slots={getFilteredSlots(r.id)}
+                externalSlots={getExternalSlots(r.id)}
                 newSlotIds={newSlotIds}
                 isMonitored={monitoredIds.has(r.id)}
                 autoBookEnabled={autoBookIds.has(r.id)}
