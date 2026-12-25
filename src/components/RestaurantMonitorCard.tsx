@@ -24,6 +24,8 @@ export interface CardCheckState {
   message?: string;
   checkedAt: string;
   windowEnd?: string | null;
+  /** dates the platform says have tables that were not opened this poll */
+  moreAvailableDates?: string[];
 }
 
 interface Props {
@@ -283,6 +285,19 @@ export default function RestaurantMonitorCard({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* Dates with tables that this poll did not open */}
+      {!isExternal && check?.status !== "failed" && (check?.moreAvailableDates?.length ?? 0) > 0 && restaurant.resyUrl && (
+        <div className="border-t border-stone-100 px-3 sm:px-5 py-2.5">
+          <p className="text-xs text-stone-700">
+            Resy also lists tables on {check!.moreAvailableDates!.slice(0, 6).map(formatDate).join(", ")}
+            {check!.moreAvailableDates!.length > 6 ? ` and ${check!.moreAvailableDates!.length - 6} more days` : ""} (times not loaded).{" "}
+            <a href={`${restaurant.resyUrl}?seats=${partySize}`} target="_blank" rel="noopener noreferrer" className="underline font-medium py-1">
+              Open on Resy<span className="sr-only"> (opens in a new tab)</span>
+            </a>
+          </p>
         </div>
       )}
 

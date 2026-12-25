@@ -1,216 +1,119 @@
 /**
  * Run with: npm run verify:venues
  *
- * Validates every restaurant's venue ID against the Resy API.
- * Uses /4/find with real NYC coordinates to check if each ID is valid.
- * Then tries to resolve correct IDs for any that fail.
+ * Checks the identifiers in src/data/restaurants.ts against the platforms'
+ * public, read-only endpoints (no login, nothing is booked):
+ *
+ *   Resy        GET /3/venue?id=<id>          → the id must exist and its url_slug must match resyUrl
+ *               GET /4/venue/calendar          → reports how far ahead Resy currently lets anyone book
+ *   SevenRooms  GET /api-yoa/availability/widget/range → the venue slug must exist
+ *
+ * OpenTable blocks scripted requests, so its slugs / ids cannot be checked here.
+ *
+ * Exit code 1 if anything is wrong. Run it in the evening New York time for the
+ * most meaningful "advance window" numbers (after the day's releases).
  */
 
-const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
+import { restaurants } from "../src/data/restaurants";
+import { addDays, nyDateString } from "../src/lib/nyTime";
+import { sevenRoomsRangeUrl } from "../src/lib/externalMonitor";
 
-const headers: Record<string, string> = {
+const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
+const UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const resyHeaders = {
   Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
   Accept: "application/json",
-  "User-Agent":
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  "User-Agent": UA,
   Origin: "https://resy.com",
   Referer: "https://resy.com/",
 };
 
-function tomorrow(): string {
-  const d = new Date();
-  d.setDate(d.getDate() + 7); // check a week out to avoid same-day closures
-  return d.toISOString().split("T")[0];
-}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// ── Phase 1: Validate venue ID via /4/find ──────────────────────────────────
-
-async function validateVenueId(
-  venueId: number,
-): Promise<{ valid: boolean; status: number; body: string; slots: number }> {
-  const date = tomorrow();
-  const params = new URLSearchParams({
-    venue_id: venueId.toString(),
-    day: date,
-    party_size: "2",
-    lat: "40.7128",
-    long: "-74.0060",
-  });
-
-  const res = await fetch(`https://api.resy.com/4/find?${params}`, { headers });
-  const body = await res.text().catch(() => "");
-
-  let slots = 0;
-  if (res.status === 200) {
+async function getJson(url: string, headers: Record<string, string>, tries = 3): Promise<{ status: number; data: unknown }> {
+  let last = { status: 0, data: null as unknown };
+  for (let i = 0; i < tries; i++) {
     try {
-      const data = JSON.parse(body);
-      slots = data?.results?.venues?.[0]?.slots?.length ?? 0;
-    } catch {}
-  }
-
-  return {
-    valid: res.status === 200 || res.status === 500,
-    status: res.status,
-    body: body.slice(0, 200),
-    slots,
-  };
-}
-
-// ── Phase 2: Resolve venue ID from slug ─────────────────────────────────────
-
-async function resolveFromSlug(slug: string): Promise<number | null> {
-  // Try /3/venue with both param names
-  for (const locParam of ["location", "location_id"]) {
-    const params = new URLSearchParams({ url_slug: slug, [locParam]: "1" });
-    try {
-      const res = await fetch(`https://api.resy.com/3/venue?${params}`, { headers });
-      if (res.ok) {
-        const data = await res.json();
-        const id = data?.id?.resy;
-        if (id) return id;
-      }
-    } catch {}
-  }
-
-  // Try search
-  try {
-    const searchName = slug.replace(/-/g, " ");
-    const params = new URLSearchParams({
-      query: searchName,
-      geo: '{"latitude":40.7128,"longitude":-74.006}',
-      types: '["venue"]',
-    });
-    const res = await fetch(
-      `https://api.resy.com/3/venuesearch/search?${params}`,
-      { headers },
-    );
-    if (res.ok) {
-      const data = await res.json();
-      const hits = data?.search?.hits ?? [];
-      for (const hit of hits) {
-        const hitSlug = hit?.url_slug ?? "";
-        if (hitSlug === slug || hitSlug.includes(slug)) {
-          return hit?.id?.resy ?? null;
-        }
-      }
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+      last = { status: res.status, data: await res.json().catch(() => null) };
+      // Resy's calendar endpoint throws intermittent 500s; anything else is a real answer.
+      if (res.status !== 500) return last;
+    } catch {
+      /* retry */
     }
-  } catch {}
-
-  return null;
+    await sleep(1000);
+  }
+  return last;
 }
 
-// ── Main ────────────────────────────────────────────────────────────────────
+function daysBetween(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+}
 
 async function main() {
-  const { restaurants } = await import("../src/data/restaurants");
-  const resyRestaurants = restaurants.filter(
-    (r) => r.resyUrl && r.resyVenueId,
-  );
+  const problems: string[] = [];
+  const today = nyDateString();
 
-  console.log(
-    `\nVerifying ${resyRestaurants.length} venue IDs against Resy API...\n`,
-  );
-
-  const results: {
-    name: string;
-    slug: string;
-    id: number;
-    valid: boolean;
-    status: number;
-    slots: number;
-    body: string;
-  }[] = [];
-
-  for (const r of resyRestaurants) {
-    const slug = r.resyUrl!.split("/venues/")[1] ?? "";
-    process.stdout.write(`  ${r.name} (${r.resyVenueId})... `);
-
-    const result = await validateVenueId(r.resyVenueId!);
-    results.push({
-      name: r.name,
-      slug,
-      id: r.resyVenueId!,
-      ...result,
-    });
-
-    if (result.valid) {
-      const slotInfo = result.slots > 0 ? ` (${result.slots} slots)` : "";
-      console.log(`✅ ${result.status}${slotInfo}`);
-    } else {
-      console.log(`❌ ${result.status} — ${result.body.slice(0, 120)}`);
+  console.log(`Resy (New York date ${today})\n`);
+  for (const r of restaurants.filter((x) => x.reservationMethod === "resy" || x.reservationMethod === "both")) {
+    const slug = r.resyUrl?.split("/venues/")[1] ?? null;
+    if (!r.resyVenueId) {
+      problems.push(`${r.id}: no resyVenueId`);
+      console.log(`✗ ${r.name}: no resyVenueId in the data file`);
+      continue;
     }
-
-    await new Promise((resolve) => setTimeout(resolve, 400));
-  }
-
-  // ── Summary ──
-  const valid = results.filter((r) => r.valid);
-  const invalid = results.filter((r) => !r.valid);
-  const withSlots = results.filter((r) => r.slots > 0);
-
-  console.log(`\n${"═".repeat(60)}`);
-  console.log(`  ✅ Valid: ${valid.length}/${results.length}`);
-  console.log(`  ❌ Invalid: ${invalid.length}`);
-  console.log(
-    `  🍽  With availability: ${withSlots.length} (${withSlots.map((r) => r.name).join(", ") || "none"})`,
-  );
-  console.log(`${"═".repeat(60)}`);
-
-  if (invalid.length === 0) {
-    console.log("\nAll venue IDs are valid!\n");
-    return;
-  }
-
-  // ── Phase 2: resolve invalid IDs ──
-  console.log(
-    `\nTrying to resolve correct IDs for ${invalid.length} invalid venues...\n`,
-  );
-
-  const fixes: { name: string; slug: string; oldId: number; newId: number }[] =
-    [];
-
-  for (const inv of invalid) {
-    process.stdout.write(`  ${inv.name} (${inv.slug})... `);
-    const newId = await resolveFromSlug(inv.slug);
-    if (newId && newId !== inv.id) {
-      console.log(`→ ${newId} (was ${inv.id})`);
-      fixes.push({
-        name: inv.name,
-        slug: inv.slug,
-        oldId: inv.id,
-        newId,
-      });
-    } else if (newId && newId === inv.id) {
-      console.log(`ID ${inv.id} is correct (API hiccup?)`);
-    } else {
-      console.log("could not resolve");
+    const venue = await getJson(`https://api.resy.com/3/venue?id=${r.resyVenueId}`, resyHeaders);
+    const v = venue.data as { id?: { resy?: number }; name?: string; url_slug?: string } | null;
+    if (venue.status !== 200 || v?.id?.resy !== r.resyVenueId) {
+      problems.push(`${r.id}: Resy does not recognise venue id ${r.resyVenueId} (HTTP ${venue.status})`);
+      console.log(`✗ ${r.name}: id ${r.resyVenueId} not found on Resy`);
+      await sleep(500);
+      continue;
     }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-
-  if (fixes.length > 0) {
-    console.log(`\n${"═".repeat(60)}`);
-    console.log("  FIXES NEEDED in src/data/restaurants.ts:\n");
-    for (const f of fixes) {
-      console.log(`    ${f.name}: resyVenueId: ${f.oldId} → ${f.newId}`);
+    if (v.url_slug !== slug) {
+      problems.push(`${r.id}: id ${r.resyVenueId} is "${v.name}" (${v.url_slug}) but resyUrl says ${slug}`);
     }
-    console.log(`${"═".repeat(60)}`);
-  }
-
-  const unresolved = invalid.filter(
-    (inv) => !fixes.some((f) => f.slug === inv.slug),
-  );
-  if (unresolved.length > 0) {
-    console.log("\n  Check these manually on resy.com:");
-    for (const u of unresolved) {
-      console.log(
-        `    ${u.name}: https://resy.com/cities/new-york-ny/venues/${u.slug}`,
-      );
-    }
-    console.log(
-      "\n  Tip: Open in Chrome → DevTools → Network → filter for 'find' → check venue_id param\n",
+    const cal = await getJson(
+      `https://api.resy.com/4/venue/calendar?venue_id=${r.resyVenueId}&num_seats=2&start_date=${today}&end_date=${addDays(today, 45)}`,
+      resyHeaders,
     );
+    const last = (cal.data as { last_calendar_day?: string | null } | null)?.last_calendar_day ?? null;
+    const window = last ? daysBetween(today, last) : null;
+    const windowNote =
+      window === null ? "booking window unknown" : window < 0 ? "NOT TAKING RESERVATIONS on Resy" : `books ${window} days ahead (data says ${r.advanceDays})`;
+    if (window !== null && window < 0) problems.push(`${r.id}: Resy calendar ended ${last} — the venue appears to have left Resy`);
+    else if (window !== null && Math.abs(window - r.advanceDays) > 1) problems.push(`${r.id}: Resy books ${window} days ahead, data says ${r.advanceDays}`);
+    console.log(`${v.url_slug === slug ? "✓" : "✗"} ${r.name}: ${v.name} [${v.url_slug}] — ${windowNote}`);
+    await sleep(600);
   }
+
+  console.log(`\nSevenRooms\n`);
+  for (const r of restaurants.filter((x) => x.reservationMethod === "sevenrooms")) {
+    if (!r.sevenRoomsVenueId) {
+      problems.push(`${r.id}: no sevenRoomsVenueId`);
+      console.log(`✗ ${r.name}: no SevenRooms venue id in the data file`);
+      continue;
+    }
+    const res = await getJson(sevenRoomsRangeUrl(r.sevenRoomsVenueId, today, 3, 2), { "User-Agent": UA, Accept: "application/json" }, 1);
+    const ok = res.status === 200 && Boolean((res.data as { data?: { availability?: unknown } } | null)?.data?.availability);
+    if (!ok) problems.push(`${r.id}: SevenRooms does not recognise "${r.sevenRoomsVenueId}" (HTTP ${res.status})`);
+    console.log(`${ok ? "✓" : "✗"} ${r.name}: ${r.sevenRoomsVenueId}`);
+    await sleep(600);
+  }
+
+  const ot = restaurants.filter((x) => x.reservationMethod === "opentable");
+  console.log(`\nOpenTable: ${ot.length} restaurants not checked (OpenTable blocks scripted requests).`);
+
+  if (problems.length > 0) {
+    console.log(`\n${problems.length} problem(s):`);
+    for (const p of problems) console.log(`  - ${p}`);
+    process.exit(1);
+  }
+  console.log("\nAll checkable identifiers are valid.");
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

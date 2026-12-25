@@ -2,106 +2,114 @@
 
 ## Overview
 
-HopeYeats is a Next.js 16 (App Router) application that monitors Resy restaurant reservation availability, auto-books slots, and sends notifications. Built with TypeScript, Tailwind CSS, and Upstash (Redis + QStash) for persistence and scheduling.
+HopeYeats ("WolfePack Eats" in the UI) is a personal Next.js 16 (App Router) app that watches hot NYC restaurants for open tables, notifies, and can book Resy tables — interactively, by auto-book while the page is open, or by a server-side "snipe" at a restaurant's drop time. TypeScript, Tailwind, Upstash Redis + QStash, an optional Cloudflare Worker in `cf-worker/`. Hosted on Railway.
 
 ## Commands
 
 ```bash
-npm run dev          # start Next.js dev server (Turbopack)
-npm run build        # production build
-npm test             # run vitest unit tests (39 tests)
-npm run typecheck    # tsc --noEmit
-npm run verify:venues  # validate all resyVenueId values via Resy API
+npm run dev            # Next.js dev server
+npm run build          # production build
+npm test               # vitest (all network is mocked)
+npm run typecheck      # tsc --noEmit
+npm run verify:venues  # check Resy venue ids/slugs/booking windows and SevenRooms slugs against live public endpoints
 ```
+
+There is no lint script. `npm run typecheck`, `npm test` and `npm run build` must pass before merging.
+
+## What works per platform (be honest in UI copy)
+
+| Platform | Monitoring | Booking |
+|----------|-----------|---------|
+| **Resy** | Yes — venue calendar + `/4/find`, anonymous. Resy's bot protection (Imperva) can refuse the server; that is reported as "could not check", never as "no tables". | Yes — on the user's own Resy token: tap-to-book, auto-book (page open), scheduled snipe (QStash), drop-time Worker (Cloudflare). |
+| **SevenRooms** | Yes — public widget endpoint `api-yoa/availability/widget/range` (max 3 days per request). DoorDash-listed restaurants are SevenRooms venues, so they are covered here; DoorDash itself may show a different allocation. | No. Deep link to SevenRooms / DoorDash. |
+| **OpenTable** | Best effort. OpenTable normally blocks server requests; cards then say "blocked" and link out. The optional cookie sync is experimental and unproven. | No. Deep link. |
+
+Monitoring and auto-book run **only while the Live page is open in a browser**. Scheduled snipes and the Worker run without a browser.
+
+Do not add CAPTCHA solving, proxy rotation or other ways around bot protection. When a platform blocks the server, say so and link out.
+
+## Security model
+
+- One shared password, `APP_PASSWORD` (env). `POST /api/session` checks it in constant time, rate-limits guesses, and sets a signed HttpOnly `SameSite=Lax` cookie (`hy_session`, 30 days). The typed first name selects the settings profile and scopes server-side data (snipes, notify log, synced cookies).
+- **Every API route must start with `requireSession(request)`** from `src/lib/auth.ts`. `src/__tests__/routeGuards.test.ts` discovers routes from disk and fails if one answers an anonymous caller with anything but 401 (or 503 when `APP_PASSWORD` is unset). Exemptions: `/api/session` (login) and `/api/cron/*` (QStash signature via `verifyQStashSignature`, no dev bypass).
+- Missing `APP_PASSWORD` ⇒ every route answers 503 with a message naming the variable. The old password that was hardcoded in the client is rejected even if configured.
+- The server never remembers a "current Resy user". Each request carries the caller's own Resy token; caches in `resyBooking.ts` are keyed by token hash.
+- Scheduled snipes store the Resy token encrypted (`sealSecret`), the QStash payload is only `{ snipeId }`, and `toPublicSnipe` is an allow-list.
+- The OpenTable cookie-sync script runs on opentable.com, so it authenticates with a 10-minute single-scope token from `/api/sync-token`, not the session cookie.
+- Route files may only export HTTP handlers and route config — put helpers in `src/lib`.
 
 ## Architecture
 
-### Frontend (`src/app/page.tsx`)
+### Pages (`src/app`)
 
-Single-page React app. All state lives here:
+All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppShell>`.
 
-- **Auth**: `authToken`, `paymentMethodId` stored in `localStorage` via `useEffect` on load
-- **Poll loop**: `useInterval`-style pattern using `useRef` + `setTimeout` in `startMonitoring()`
-- **WAF backoff**: `consecutiveFailsRef` (ref, for stale-closure-safe reads) + `consecutiveFails` (state, for DebugPanel display)
-- **Smart polling tiers**: tier1 = auto-book restaurants (every poll), tier2 = monitor-only (rotated in groups of ~10)
-- **Debug log**: `debugLog: LogEntry[]` — 200-entry rolling buffer fed by `addLog(level, module, msg, data?)`
-- **Memoized computations**: `debugErrorCount`, `monitoredNames`, `autoBookNames` — keep renders O(1) on the hot path
-- **Global error capture**: `window.onerror` and `unhandledrejection` both routed into `addLog("error", "ui", ...)`
+| Page | Purpose |
+|------|---------|
+| `page.tsx` | Live tab: polling loop, restaurant cards, tap-to-book, auto-book toggles, settings drawer, activity log. The loop reads everything through refs so it never runs on a stale closure. Auto-book restaurants are checked every poll; the rest rotate in groups of 15; OpenTable/SevenRooms every 5th cycle. |
+| `snipe/page.tsx` | Schedule a server-side snipe for the next drop. |
+| `notify/page.tsx` | Bulk-place Resy "Notify Me" requests. |
 
-### Components
+### Components (`src/components`)
 
-| Component | Purpose |
-|-----------|---------|
-| `src/components/DebugPanel.tsx` | Floating debug panel with system snapshot, level/module filters, "Copy for Claude" markdown report |
-| `src/components/SnipePanel.tsx` | UI for launching a real-time snipe (SSE stream from `/api/resy-snipe`). Accepts `onLog` prop to forward events to the shared debug log |
+`AuthGate` (session context), `AppShell`/`AppNav`, `LoginPage`, `SettingsDrawer`, `ResyConnectCard`, `ResyCookieSync`, `RestaurantMonitorCard`, `SnipePanel`, `DebugPanel`, `LogPanel`, `Toast`.
 
-### Lib
+### Lib (`src/lib`)
 
 | File | Purpose |
 |------|---------|
-| `src/lib/logger.ts` | `LogEntry` type, `makeTs()`, `formatEntry()` — foundation for all structured logging |
-| `src/lib/resyApi.ts` | Resy HTTP client: `fetchAvailability()`, `AvailabilitySlot` type |
-| `src/lib/resyMonitor.ts` | `MonitoredRestaurant` config type + all 34 monitored restaurants with IDs, URLs, and booking window metadata |
-| `src/lib/resyBooking.ts` | Low-level booking call: `bookReservation()` |
-| `src/lib/emailTemplates.ts` | Email template helpers: `getNearestPreferredDay()`, `buildResyUrl()`, `getBookingContext()` |
-| `src/lib/notifications.ts` | Multi-channel notification dispatch: email, Discord/Slack webhook, ntfy.sh push. Also exports `buildSmsEmail()` and `SMS_GATEWAYS` |
-| `src/lib/scheduledSnipes.ts` | QStash-backed scheduled snipe CRUD |
+| `auth.ts` | Password check, signed tokens, `requireSession`, sync tokens, login throttle, `sealSecret`/`openSecret` |
+| `nyTime.ts` | New York dates, DST-correct `zonedTimeToUtc`, `nextDropInstant`, `diningDateForNextDrop`, `parseBookingTimeTo24`. Use these instead of `toISOString()` or fixed UTC offsets. |
+| `appUrl.ts` | `getPublicAppUrl()` (`APP_URL` → `RAILWAY_PUBLIC_DOMAIN`; throws in production otherwise), `isSafeOutboundUrl()` |
+| `resyApi.ts` | Resy read client: `findAvailabilityDetailed`, `fetchVenueCalendar`, `checkVenueAvailability` — each returns an explicit outcome (`blocked`, `rate_limited`, `venue_not_found`, `error`) rather than an empty list |
+| `resyBooking.ts` | `validateResyToken`, `getSlotDetails`, `bookReservation` (flags `uncertain` outcomes), reservation lookup and meal-period conflicts |
+| `resyMonitor.ts` | Per-client snapshot diffing. `updateSnapshot` must not be called for a failed check. |
+| `slotSelection.ts` / `slotFilters.ts` | What counts as an acceptable slot (shared by browser and server). Unattended booking requires explicit days and a bounded window. |
+| `snipeRunner.ts` | The snipe loop (pure, dependency-injected, heavily tested) |
+| `snipeStore.ts` / `snipeValidation.ts` | Snipes in Redis (one hash field each, atomic run claim), request validation |
+| `externalMonitor.ts` | SevenRooms / OpenTable URLs, parsers, outcome roll-up |
+| `syncedCookies.ts`, `notifyRecords.ts`, `redis.ts`, `qstash.ts` | Per-user stores and service clients |
+| `notifications.ts` | ntfy + webhook dispatch with URL/topic validation |
+| `settings.ts` | Per-profile settings in localStorage (`normalizeSettings` strips retired fields such as a stored Resy password) |
+| `clientApi.ts`, `useResyAuth.ts` | Browser fetch wrapper (signals sign-out), Resy connection hook |
+| `workerSync.ts` | Builds the restaurant list sent to the Worker from server-side data |
 
-### API Routes (`src/app/api/`)
-
-All routes use structured `console.log` with `[Route] START/DONE/ERROR` pattern and `ms` timing.
+### API routes (`src/app/api`)
 
 | Route | Purpose |
 |-------|---------|
-| `resy-auth/route.ts` | Validate token, login with email/password, logout |
-| `resy-monitor/route.ts` | Poll availability for a batch of restaurants; returns new slots |
-| `resy-book/route.ts` | Book a specific reservation slot |
-| `resy-snipe/route.ts` | SSE stream — polls aggressively until slot appears then books it |
-| `send-email/route.ts` | Send email via Nodemailer (Gmail app password) |
-| `calendar/route.ts` | Generate `.ics` calendar file for a reservation |
-| `cron/route.ts` | QStash cron entrypoint for scheduled snipes |
-| `scheduled-snipes/route.ts` | CRUD for scheduled snipe jobs (backed by Upstash Redis) |
+| `session` | Sign in / who am I / sign out |
+| `sync-token` | Short-lived token for the OpenTable cookie-sync script |
+| `resy-auth` | Validate a Resy token or exchange email+password for one (nothing stored server-side) |
+| `resy-monitor` | NDJSON stream: per-restaurant results with `status`, auto-book events |
+| `resy-book` | Book one slot on the caller's Resy account |
+| `resy-notify` | Place Resy Notify requests; per-user log |
+| `scheduled-snipes` | Create / list / cancel snipes |
+| `cron/snipe-scheduler` | QStash callback ~45 s before the drop: claims the run, waits for the drop, runs `runSnipe` |
+| `opentable-monitor`, `sevenrooms-monitor` | External availability with explicit `status` per restaurant |
+| `resy-cookies`, `ot-cookies` | Optional per-user cookie sync |
+| `cf-sync` | Push config to / read status from the Cloudflare Worker |
 
-## Logging System
+### Cloudflare Worker (`cf-worker/`)
 
-Every log entry is a `LogEntry`:
-```ts
-{ ts: "14:32:01", level: "info" | "debug" | "warn" | "error" | "success", module: string, msg: string, data?: Record<string, unknown> }
-```
+`worker.js` (entry) → `handlers.js` (I/O) → `lib.js` (pure rules, tested from `src/__tests__/worker.test.ts`). See `cf-worker/README.md`. Deploying it is a manual step (`npx wrangler deploy`).
 
-`module` values: `poll`, `snipe`, `auth`, `book`, `email`, `ui`
+## Key invariants
 
-The DebugPanel "Copy for Claude" button generates a full markdown diagnostic report including auth status, poll counters, WAF state, recent errors, and the last 100 log entries.
+- A failed or blocked check is never presented as "no availability", in data or in UI copy.
+- At most one booking per snipe run / per Worker drop / per auto-book restaurant; an unclear `/3/book` response stops further attempts until Resy's reservation list answers.
+- Nothing is defaulted for unknown restaurant data: no drop time ⇒ cannot be synced to the Worker; no time window ⇒ nothing is auto-booked.
+- Identifiers in `src/data/restaurants.ts` must be verified against the platform (see `npm run verify:venues`) — never guessed. `src/data/verification.ts` records what was checked and how.
+- `advanceDays` = how many days ahead the platform lets you book; `bookingTime` = New York wall-clock time of the daily release, or `null` if unknown/rolling.
 
 ## Testing
 
-```bash
-src/__tests__/
-  logger.test.ts         # makeTs() format, formatEntry() padding and data serialization
-  notifications.test.ts  # buildSmsEmail() carrier formatting and edge cases
-  restaurants.test.ts    # data integrity: unique IDs, required fields, valid venue IDs
-  emailTemplates.test.ts # getNearestPreferredDay, buildResyUrl, getBookingContext urgency tiers
-```
+`src/__tests__/` — auth and route guards, time zones/DST and drop times, public URL resolution, slot selection and filters, the snipe loop (idempotency, uncertain outcomes), snipe store and scheduling routes, monitoring outcomes and external-platform parsing, the Worker (auth, slot choice, double-booking), restaurant data integrity, notifications, logger. Network, Redis and QStash are always mocked; tests never contact Resy.
 
-Run with `npm test`. All 39 tests must pass before merging.
+UI checks are done with Playwright against a local production build (`APP_PASSWORD=… npx next start`) at 375, 768 and 1280 px.
 
-## Key Invariants
+## Environment variables
 
-- `resyVenueId` in `resyMonitor.ts` must be a valid numeric string — run `npm run verify:venues` after adding restaurants
-- `advanceDays` in restaurant config = days before dining date when Resy opens booking (e.g., `28` = 4 weeks)
-- WAF backoff triggers after 3 consecutive all-500 polls; resets on any success
-- Auto-book restaurants are always included in every poll (tier1), monitor-only restaurants rotate in groups
-- The debug log is client-side only; API route logs go to server stdout (Vercel function logs)
+See `.env.local.example`. Required: `APP_PASSWORD`. For scheduled snipes: `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY`, and `APP_URL` unless `RAILWAY_PUBLIC_DOMAIN` is present. Optional: `SESSION_SECRET`, `QSTASH_URL`, `RESY_RELAY_URL`, `RESY_RELAY_SECRET`.
 
-## Environment Variables
-
-Required in `.env.local` or Vercel:
-```
-QSTASH_TOKEN=
-QSTASH_CURRENT_SIGNING_KEY=
-QSTASH_NEXT_SIGNING_KEY=
-UPSTASH_REDIS_REST_URL=
-UPSTASH_REDIS_REST_TOKEN=
-```
-
-Gmail credentials are entered in-app (not env vars) and stored in `localStorage`.
+Resy tokens, ntfy topics and webhook URLs are entered in the app and kept in the browser's localStorage.

@@ -39,7 +39,12 @@ export async function POST(request: Request) {
   if (!body?.authToken) return NextResponse.json({ error: "Connect your Resy account first" }, { status: 400 });
 
   const resy = await validateResyToken(body.authToken);
-  if ("error" in resy) return NextResponse.json({ error: `Resy rejected your saved login (${resy.error}). Reconnect Resy.` }, { status: 400 });
+  if ("error" in resy) {
+    return NextResponse.json(
+      { error: resy.invalid ? "Resy says your saved login has expired. Reconnect Resy, then sync again." : `Could not confirm your Resy login right now (${resy.error}). Nothing was synced.` },
+      { status: resy.invalid ? 400 : 502 },
+    );
+  }
   if (resy.paymentMethodId == null) return NextResponse.json({ error: "Your Resy account has no payment method on file." }, { status: 400 });
 
   const { accepted, rejected } = buildWorkerRestaurants(Array.isArray(body.restaurants) ? body.restaurants.slice(0, 40) : []);

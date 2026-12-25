@@ -218,7 +218,15 @@ function HomeInner() {
     const cycle = pollCycleRef.current++;
     const currentResy = resyRef.current;
     const brunch = mealFilterRef.current === "brunch";
+    // What the user really wants booked / pushed: never affected by the brunch view.
+    const realFilters = filtersFrom(currentSettings, false);
+    // What is shown on screen right now.
     const timeFilters = filtersFrom(currentSettings, brunch);
+    // Which days the server should look at: the real ones, plus the weekend while the brunch view is open.
+    const pollFilters: TimeFilters =
+      brunch && (realFilters.preferredDays?.length ?? 0) > 0
+        ? { ...realFilters, preferredDays: Array.from(new Set([...(realFilters.preferredDays ?? []), "saturday", "sunday"])) }
+        : realFilters;
     const partySize = currentSettings.partySize;
 
     // Auto-book restaurants every poll; the rest in rotating groups (all of them on the first poll).
@@ -256,7 +264,8 @@ function HomeInner() {
             notifications,
             authToken: currentResy.authToken,
             autoBookIds: tier1.length > 0 && currentResy.isConnected ? tier1 : undefined,
-            timeFilters,
+            timeFilters: pollFilters,
+            autoBookFilters: realFilters,
           }),
         });
 
@@ -272,7 +281,7 @@ function HomeInner() {
               const diff = event.diff as SerializableSlotDiff;
               setCheckStates((prev) => ({
                 ...prev,
-                [diff.restaurant.id]: { status: diff.status, failure: diff.failure, checkedAt: diff.checkedAt, windowEnd: diff.windowEnd ?? null },
+                [diff.restaurant.id]: { status: diff.status, failure: diff.failure, checkedAt: diff.checkedAt, windowEnd: diff.windowEnd ?? null, moreAvailableDates: diff.moreAvailableDates },
               }));
               // A failed check carries the last known slots; never overwrite real data with "nothing".
               if (diff.status !== "failed") {
@@ -345,7 +354,7 @@ function HomeInner() {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               signal: controller.signal,
-              body: JSON.stringify({ restaurantIds: ids, partySize, daysAhead: 14, timeFilters }),
+              body: JSON.stringify({ restaurantIds: ids, partySize, daysAhead: 14, timeFilters: pollFilters }),
             });
             if (!res.ok || !res.body) {
               addLog("error", "poll", `${endpoint} failed (HTTP ${res.status})`);

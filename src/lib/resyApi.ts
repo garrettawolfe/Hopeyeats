@@ -867,6 +867,8 @@ export interface VenueCheck {
   failure?: CheckFailure;
   datesChecked: number;
   datesFailed: number;
+  /** dates whose slots in `slots` are complete and current */
+  okDates: string[];
 }
 
 /**
@@ -885,7 +887,7 @@ export async function checkVenueAvailability(
 ): Promise<VenueCheck> {
   const datesToCheck = dates.slice(0, Math.min(dates.length, maxDates));
   if (datesToCheck.length === 0) {
-    return { slots: [], status: "ok", datesChecked: 0, datesFailed: 0 };
+    return { slots: [], status: "ok", datesChecked: 0, datesFailed: 0, okDates: [] };
   }
 
   const venueStart = Date.now();
@@ -893,6 +895,7 @@ export async function checkVenueAvailability(
   let failed = 0;
   let checked = 0;
   let failure: CheckFailure | undefined;
+  const okDates: string[] = [];
 
   for (let i = 0; i < datesToCheck.length; i += 2) {
     const batch = datesToCheck.slice(i, i + 2);
@@ -904,15 +907,17 @@ export async function checkVenueAvailability(
       ),
     );
 
-    for (const result of results) {
+    results.forEach((result, idx) => {
       checked++;
       if (result.ok) {
-        allSlots.push(...parseSlots(result.data, venueId, venueName, resyBaseUrl, partySize));
+        okDates.push(batch[idx]);
+        // Keep only slots for the date that was asked about.
+        allSlots.push(...parseSlots(result.data, venueId, venueName, resyBaseUrl, partySize).filter((s) => s.date === batch[idx]));
       } else {
         failed++;
         failure = failure ?? result.reason;
       }
-    }
+    });
 
     // No point hammering a venue id Resy does not know, or pushing through a block.
     if (failure === "venue_not_found" || failure === "rate_limited" || (failure === "blocked" && failed === checked)) {
@@ -939,6 +944,7 @@ export async function checkVenueAvailability(
     ...(failure ? { failure } : {}),
     datesChecked: datesToCheck.length,
     datesFailed: failed,
+    okDates,
   };
 }
 

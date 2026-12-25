@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   SESSION_COOKIE,
   _resetLoginThrottle,
+  clientIp,
   getAuthConfig,
   isSameOrigin,
   issueSessionToken,
@@ -235,6 +236,24 @@ describe("names and throttling", () => {
     expect(sanitizeUserName("x".repeat(41))).toBeNull();
     expect(sanitizeUserName(7)).toBeNull();
     expect(userKey("Hope Yeats")).toBe("hope_yeats");
+  });
+
+  it("does not trust a client-supplied X-Forwarded-For entry for throttling", () => {
+    const withHeaders = (h: Record<string, string>) => new Request("https://app.example.com/", { headers: h });
+    // The edge appends the real address last; the first entry is whatever the caller typed.
+    expect(clientIp(withHeaders({ "x-forwarded-for": "1.1.1.1, 203.0.113.9" }))).toBe("203.0.113.9");
+    expect(clientIp(withHeaders({ "x-forwarded-for": "6.6.6.6, 1.1.1.1, 203.0.113.9" }))).toBe("203.0.113.9");
+    expect(clientIp(withHeaders({ "x-real-ip": "203.0.113.9", "x-forwarded-for": "1.1.1.1" }))).toBe("203.0.113.9");
+    expect(clientIp(withHeaders({}))).toBe("unknown");
+  });
+
+  it("has a global backstop when failures are spread across many addresses", () => {
+    _resetLoginThrottle();
+    const t0 = 5_000_000;
+    for (let i = 0; i < 150; i++) recordLoginFailure(`10.0.${Math.floor(i / 250)}.${i % 250}`, t0);
+    expect(loginLockoutSeconds("198.51.100.77", t0 + 1000)).toBeGreaterThan(0);
+    expect(loginLockoutSeconds("198.51.100.77", t0 + 11 * 60 * 1000)).toBe(0);
+    _resetLoginThrottle();
   });
 
   it("locks out after repeated failures and recovers after the window", () => {

@@ -84,6 +84,12 @@ export interface UpdateOptions {
    *         (we do not know they are gone) and only add what we did see.
    */
   complete: boolean;
+  /**
+   * With `complete: false`: dates we DO have the full, current answer for
+   * (read successfully, or known to have no inventory). Previously seen slots
+   * on these dates are replaced; slots on other dates are kept as last known.
+   */
+  authoritativeDates?: string[];
   now?: number;
 }
 
@@ -108,7 +114,10 @@ export function updateSnapshot(
 
   const merged = new Map<string, AvailabilitySlot>();
   if (previous && !options.complete) {
-    for (const [id, slot] of previous.slots) merged.set(id, slot);
+    const authoritative = new Set(options.authoritativeDates ?? []);
+    for (const [id, slot] of previous.slots) {
+      if (!authoritative.has(slot.date)) merged.set(id, slot);
+    }
   }
   for (const slot of currentSlots) merged.set(slot.id, slot);
 
@@ -120,10 +129,10 @@ export function updateSnapshot(
   } else {
     newSlots = currentSlots.filter((s) => !previous.slotIds.has(s.id) && !isRecentlyAlerted(state, s.id, now));
     for (const slot of newSlots) markAlerted(state, slot.id, now);
-    if (options.complete) {
-      for (const [id, slot] of previous.slots) {
-        if (!merged.has(id)) droppedSlots.push(slot);
-      }
+    // Whatever was known and is no longer in the merged picture is gone
+    // (for a partial check that is only slots on dates we re-read).
+    for (const [id, slot] of previous.slots) {
+      if (!merged.has(id)) droppedSlots.push(slot);
     }
   }
 
@@ -169,6 +178,8 @@ export interface SerializableSlotDiff {
   datesChecked?: number;
   /** last date Resy currently lets anyone book, when known */
   windowEnd?: string | null;
+  /** dates Resy reports as having tables that were not opened this poll (no slot detail) */
+  moreAvailableDates?: string[];
 }
 
 export interface MonitorPollResult {

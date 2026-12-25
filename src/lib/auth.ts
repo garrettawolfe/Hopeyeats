@@ -267,30 +267,53 @@ const MAX_ATTEMPTS = 8;
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const attempts = new Map<string, { count: number; resetAt: number }>();
 
+/**
+ * The caller's address as seen by the hosting edge. The left-most
+ * X-Forwarded-For entry is whatever the client chose to send, so it is not
+ * used: the edge's own header (X-Real-IP) or the last hop it appended is.
+ */
 export function clientIp(request: Request): string {
+  const real = request.headers.get("x-real-ip");
+  if (real) return real.trim();
   const xff = request.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim();
-  return request.headers.get("x-real-ip") ?? "unknown";
+  if (xff) {
+    const hops = xff.split(",").map((h) => h.trim()).filter(Boolean);
+    if (hops.length > 0) return hops[hops.length - 1];
+  }
+  return "unknown";
 }
+
+/** All failed logins, whatever their source: a backstop if per-address limits are evaded. */
+const GLOBAL_KEY = "*";
+const GLOBAL_MAX_ATTEMPTS = 150;
 
 /** Returns seconds to wait if the caller is locked out, else 0. */
-export function loginLockoutSeconds(ip: string, now: number = Date.now()): number {
-  const entry = attempts.get(ip);
+function lockoutFor(key: string, max: number, now: number): number {
+  const entry = attempts.get(key);
   if (!entry) return 0;
   if (now >= entry.resetAt) {
-    attempts.delete(ip);
+    attempts.delete(key);
     return 0;
   }
-  return entry.count >= MAX_ATTEMPTS ? Math.ceil((entry.resetAt - now) / 1000) : 0;
+  return entry.count >= max ? Math.ceil((entry.resetAt - now) / 1000) : 0;
 }
 
-export function recordLoginFailure(ip: string, now: number = Date.now()): void {
-  const entry = attempts.get(ip);
+export function loginLockoutSeconds(ip: string, now: number = Date.now()): number {
+  return Math.max(lockoutFor(ip, MAX_ATTEMPTS, now), lockoutFor(GLOBAL_KEY, GLOBAL_MAX_ATTEMPTS, now));
+}
+
+function bump(key: string, now: number): void {
+  const entry = attempts.get(key);
   if (!entry || now >= entry.resetAt) {
-    attempts.set(ip, { count: 1, resetAt: now + ATTEMPT_WINDOW_MS });
+    attempts.set(key, { count: 1, resetAt: now + ATTEMPT_WINDOW_MS });
   } else {
     entry.count++;
   }
+}
+
+export function recordLoginFailure(ip: string, now: number = Date.now()): void {
+  bump(ip, now);
+  bump(GLOBAL_KEY, now);
   if (attempts.size > 5000) {
     for (const [key, value] of attempts) if (now >= value.resetAt) attempts.delete(key);
   }

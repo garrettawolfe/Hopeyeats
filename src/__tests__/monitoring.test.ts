@@ -64,6 +64,21 @@ describe("slot diffing", () => {
     expect(full.newSlots).toHaveLength(0);
   });
 
+  it("on a partial check, replaces slots only for dates it has a full answer for", () => {
+    const state = createMonitorState();
+    updateSnapshot(state, restaurant, [slot("2026-02-13", "19:00"), slot("2026-02-14", "19:00"), slot("2026-02-15", "19:00")], { complete: true, now: 0 });
+    // Feb 13 re-read (19:00 is gone, 20:00 appeared); Feb 14 is now sold out per the calendar; Feb 15 was not opened.
+    const d = updateSnapshot(state, restaurant, [slot("2026-02-13", "20:00")], {
+      complete: false,
+      authoritativeDates: ["2026-02-13", "2026-02-14"],
+      now: 60_000,
+    });
+    expect(d.newSlots.map((s) => `${s.date} ${s.time}`)).toEqual(["2026-02-13 20:00"]);
+    expect(d.droppedSlots.map((s) => `${s.date} ${s.time}`).sort()).toEqual(["2026-02-13 19:00", "2026-02-14 19:00"]);
+    const known = [...state.snapshots.get("lilia")!.slots.values()].map((s) => `${s.date} ${s.time}`).sort();
+    expect(known).toEqual(["2026-02-13 20:00", "2026-02-15 19:00"]);
+  });
+
   it("suppresses a flapping slot for ten minutes, then reports it again", () => {
     const state = createMonitorState();
     const a = slot("2026-02-13", "19:00");
@@ -130,12 +145,18 @@ describe("Resy availability outcomes", () => {
     expect(result).toMatchObject({ ok: false, reason: "error" });
   });
   it("checkVenueAvailability reports failed / partial / ok and stops on an unknown venue", async () => {
-    let n = 0;
     const { api } = await findWith(() => new Response("", { status: 200 }));
-    globalThis.fetch = vi.fn(async () => (n++ === 0 ? new Response(venue([{ date: { start: "2026-02-13 19:00:00", end: "" }, config: { id: 1, token: "t", type: "Dining" }, size: { min: 2, max: 2 } }]), { status: 200 }) : new Response('{"x":1}', { status: 502 }))) as unknown as typeof fetch;
+    // Feb 13 answers with one table; Feb 14 fails.
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const day = JSON.parse(String(init?.body)).day as string;
+      return day === "2026-02-13"
+        ? new Response(venue([{ date: { start: "2026-02-13 19:00:00", end: "" }, config: { id: 1, token: "t", type: "Dining" }, size: { min: 2, max: 2 } }]), { status: 200 })
+        : new Response('{"x":1}', { status: 502 });
+    }) as unknown as typeof fetch;
     const partial = await api.checkVenueAvailability(418, "Lilia", "https://resy.com/x", ["2026-02-13", "2026-02-14"], 2);
     expect(partial.status).toBe("partial");
     expect(partial.slots).toHaveLength(1);
+    expect(partial.okDates).toEqual(["2026-02-13"]);
 
     const calls = vi.fn(async () => new Response(JSON.stringify({ results: { venues: [] } }), { status: 200 }));
     globalThis.fetch = calls as unknown as typeof fetch;

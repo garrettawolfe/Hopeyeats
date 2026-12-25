@@ -92,45 +92,74 @@ const MAX_WINDOW_DAYS = 45;
  * inventory, then fetch slots for the first few of those days. If the calendar
  * cannot be read, fall back to looking at the nearest preferred days directly.
  */
+interface RestaurantCheck extends VenueCheck {
+  windowEnd?: string | null;
+  /** dates for which `slots` is the full current answer */
+  authoritativeDates: string[];
+  /** dates the calendar reports as available that were not opened this poll */
+  moreAvailableDates: string[];
+}
+
 async function checkRestaurant(
   restaurant: MonitoredRestaurant,
   partySize: number,
   authToken: string | undefined,
   filters: TimeFilters | undefined,
   maxDates: number,
-): Promise<VenueCheck & { windowEnd?: string | null }> {
+): Promise<RestaurantCheck> {
   const today = nyDateString();
-  const windowDays = Math.min(Math.max(restaurant.advanceDays, 1), MAX_WINDOW_DAYS);
-  const calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, addDays(today, windowDays), partySize, authToken);
+  const windowDays = Math.min(Math.max(restaurant.advanceDays + 2, 3), MAX_WINDOW_DAYS);
+  const windowEndDate = addDays(today, windowDays);
+  let calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, windowEndDate, partySize, authToken);
+  if (!calendar.ok && calendar.reason === "error") {
+    // Resy's calendar endpoint fails intermittently with a 500; one retry usually succeeds.
+    await delay(350);
+    calendar = await fetchVenueCalendar(restaurant.resyVenueId, today, windowEndDate, partySize, authToken);
+  }
 
   if (!calendar.ok) {
     if (calendar.reason === "venue_not_found" || calendar.reason === "rate_limited" || calendar.reason === "blocked") {
-      return { slots: [], status: "failed", failure: calendar.reason, datesChecked: 0, datesFailed: 0 };
+      return { slots: [], status: "failed", failure: calendar.reason, datesChecked: 0, datesFailed: 0, okDates: [], authoritativeDates: [], moreAvailableDates: [] };
     }
-    // Calendar had a transient error: look at the nearest preferred days directly.
+    // Calendar had a persistent error: look at the nearest preferred days directly.
     const fallbackDates = filterDatesByPreference(getForwardDates(Math.min(windowDays + 1, 14)), filters).slice(0, maxDates);
     const direct = await checkVenueAvailability(
       restaurant.resyVenueId, restaurant.name, restaurant.resyUrl, fallbackDates, partySize, authToken, maxDates,
     );
     // The window was not fully covered, so a clean result is still only partial.
-    return { ...direct, status: direct.status === "ok" ? "partial" : direct.status, failure: direct.failure ?? "error" };
+    return {
+      ...direct,
+      status: direct.status === "ok" ? "partial" : direct.status,
+      failure: direct.failure ?? "error",
+      authoritativeDates: direct.okDates,
+      moreAvailableDates: [],
+    };
   }
 
   const wanted = filterDatesByPreference(calendar.availableDates, filters);
   const toFetch = wanted.slice(0, maxDates);
+  const notFetched = wanted.slice(maxDates);
+  // Days the calendar covers that are not "available" have no tables: that is a full answer for them.
+  const availableSet = new Set(calendar.availableDates);
+  const soldOutDates = calendar.scheduledDates.filter((d) => !availableSet.has(d));
+
   if (toFetch.length === 0) {
-    // Whole window checked in one call; nothing bookable on the days the user wants.
-    return { slots: [], status: "ok", datesChecked: calendar.scheduledDates.length, datesFailed: 0, windowEnd: calendar.lastCalendarDay };
+    // Whole window read in one call; nothing bookable on the days the user wants.
+    return {
+      slots: [], status: "ok", datesChecked: calendar.scheduledDates.length, datesFailed: 0, okDates: [],
+      windowEnd: calendar.lastCalendarDay, authoritativeDates: calendar.scheduledDates, moreAvailableDates: [],
+    };
   }
   const detail = await checkVenueAvailability(
     restaurant.resyVenueId, restaurant.name, restaurant.resyUrl, toFetch, partySize, authToken, maxDates,
   );
-  const truncated = wanted.length > toFetch.length;
   return {
     ...detail,
-    status: detail.status === "ok" && truncated ? "partial" : detail.status,
+    // Dates beyond the per-poll limit are reported separately (moreAvailableDates), not as a failure.
     datesChecked: calendar.scheduledDates.length,
     windowEnd: calendar.lastCalendarDay,
+    authoritativeDates: [...soldOutDates, ...detail.okDates],
+    moreAvailableDates: notFetched,
   };
 }
 
@@ -161,6 +190,8 @@ export async function POST(request: Request) {
       authToken?: string;
       autoBookIds?: string[];
       timeFilters?: TimeFilters;
+      /** the user's real booking preferences; never the temporary brunch view */
+      autoBookFilters?: TimeFilters;
       dateLimits?: Record<string, number>;
     };
     const { restaurantIds, reset = false, authToken, autoBookIds, timeFilters, dateLimits } = body;
@@ -295,11 +326,11 @@ export async function POST(request: Request) {
         const batchResults = await Promise.all(
           batch.map(async (restaurant): Promise<SerializableSlotDiff> => {
             const maxDates = Math.min(Math.max(dateLimits?.[restaurant.id] ?? 3, 1), MAX_FIND_DATES_PER_VENUE);
-            let check: VenueCheck & { windowEnd?: string | null };
+            let check: RestaurantCheck;
             try {
               check = await checkRestaurant(restaurant, partySize, authToken, timeFilters, quiet ? Math.min(maxDates, 2) : maxDates);
             } catch {
-              check = { slots: [], status: "failed", failure: "error", datesChecked: 0, datesFailed: 0 };
+              check = { slots: [], status: "failed", failure: "error", datesChecked: 0, datesFailed: 0, okDates: [], authoritativeDates: [], moreAvailableDates: [] };
             }
 
             if (check.status === "failed") {
@@ -318,19 +349,34 @@ export async function POST(request: Request) {
               };
             }
 
-            const diff = updateSnapshot(monitorState, restaurant, check.slots, { complete: check.status === "ok" });
+            // The answer is complete unless some date could not be read; dates we
+            // deliberately did not open are listed in moreAvailableDates instead.
+            const diff = updateSnapshot(monitorState, restaurant, check.slots, {
+              complete: check.status === "ok" && check.moreAvailableDates.length === 0,
+              authoritativeDates: check.authoritativeDates,
+            });
             const snapshot = monitorState.snapshots.get(restaurant.id)!;
+            // Slots remembered for dates we did not open this poll are only "last known";
+            // drop them once the calendar no longer lists the date at all.
+            const stillListed = new Set([...check.authoritativeDates, ...check.moreAvailableDates]);
+            for (const [id, slot] of snapshot.slots) {
+              if (check.windowEnd !== undefined && !stillListed.has(slot.date)) {
+                snapshot.slots.delete(id);
+                snapshot.slotIds.delete(id);
+              }
+            }
             return {
               restaurant,
               currentSlots: Array.from(snapshot.slots.values()),
               newSlots: diff.newSlots,
               droppedSlots: diff.droppedSlots,
-              totalAvailable: diff.totalAvailable,
+              totalAvailable: snapshot.slots.size,
               checkedAt: diff.checkedAt,
               status: check.status,
               ...(check.failure ? { failure: check.failure } : {}),
               datesChecked: check.datesChecked,
               windowEnd: check.windowEnd ?? null,
+              ...(check.moreAvailableDates.length > 0 ? { moreAvailableDates: check.moreAvailableDates } : {}),
             };
           }),
         );
@@ -359,7 +405,7 @@ export async function POST(request: Request) {
             if (!autoBookIds!.includes(serialized.restaurant.id)) continue;
             if (serialized.status === "failed") continue;
 
-            const candidates = serialized.currentSlots.filter((slot) => slotEligibleForAutoBook(slot, timeFilters));
+            const candidates = serialized.currentSlots.filter((slot) => slotEligibleForAutoBook(slot, body.autoBookFilters));
             if (candidates.length === 0) continue;
 
             // Unattended booking needs to KNOW what the account already holds.

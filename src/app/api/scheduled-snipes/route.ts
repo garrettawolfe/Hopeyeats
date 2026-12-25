@@ -100,7 +100,14 @@ export async function POST(request: Request) {
   // Fail now, not at the drop, if the Resy session is dead or has no card.
   const resy = await validateResyToken(authToken);
   if ("error" in resy) {
-    return NextResponse.json({ error: `Resy rejected your saved login (${resy.error}). Reconnect Resy in Settings.` }, { status: 400 });
+    return NextResponse.json(
+      {
+        error: resy.invalid
+          ? "Resy says your saved login has expired. Reconnect Resy in Settings, then schedule again."
+          : `Could not confirm your Resy login right now (${resy.error}). Nothing was scheduled — try again in a minute.`,
+      },
+      { status: resy.invalid ? 400 : 502 },
+    );
   }
   if (resy.paymentMethodId == null) {
     return NextResponse.json({ error: "Your Resy account has no payment method on file — add one on resy.com first." }, { status: 400 });
