@@ -33,6 +33,11 @@ export interface AppSettings {
   webhookEnabled: boolean;
   webhookUrl: string;
   webhookType: "discord" | "slack" | "generic";
+  // Guest info (for SevenRooms booking)
+  guestFirstName: string;
+  guestLastName: string;
+  guestEmail: string;
+  guestPhone: string;
 }
 
 export const DEFAULT_DAY_TIME_WINDOWS: Record<string, DayTimeWindow> = {
@@ -63,6 +68,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   webhookEnabled: false,
   webhookUrl: "",
   webhookType: "discord",
+  guestFirstName: "",
+  guestLastName: "",
+  guestEmail: "",
+  guestPhone: "",
 };
 
 const DAYS = [
@@ -733,6 +742,54 @@ export default function SettingsDrawer({
                     />
                   </div>
                 )}
+              </div>
+            </div>
+          </section>
+
+          {/* Guest Info */}
+          <section className="mb-6">
+            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-3">Guest Info</h3>
+            <p className="text-[11px] text-stone-400 mb-3">Required for SevenRooms bookings (Tokyo Record Bar, Pearlbox, etc.)</p>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[11px] text-stone-500 mb-1 block">First name</label>
+                <input
+                  type="text"
+                  placeholder="Garrett"
+                  value={local.guestFirstName}
+                  onChange={(e) => update({ guestFirstName: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-stone-500 mb-1 block">Last name</label>
+                <input
+                  type="text"
+                  placeholder="Wolfe"
+                  value={local.guestLastName}
+                  onChange={(e) => update({ guestLastName: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-stone-500 mb-1 block">Email</label>
+                <input
+                  type="email"
+                  placeholder="you@example.com"
+                  value={local.guestEmail}
+                  onChange={(e) => update({ guestEmail: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-stone-500 mb-1 block">Phone</label>
+                <input
+                  type="tel"
+                  placeholder="2125551234"
+                  value={local.guestPhone}
+                  onChange={(e) => update({ guestPhone: e.target.value })}
+                  className="w-full px-2.5 py-1.5 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-gold/50"
+                />
               </div>
             </div>
           </section>

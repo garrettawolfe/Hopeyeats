@@ -28,6 +28,9 @@ interface ExternalSlot {
   date: string;
   time: string;
   partySize: number;
+  platform?: "opentable" | "sevenrooms" | "doordash";
+  openTableRid?: number;
+  sevenRoomsVenueId?: string;
 }
 
 interface Props {
@@ -198,23 +201,56 @@ export default function RestaurantMonitorCard({
                   : `https://www.sevenrooms.com/reservations/${restaurant.sevenRoomsVenueId}`;
               return sortedDates.map((date) => {
                 const dateSlots = byDate.get(date)!;
+                const isSR = restaurant.reservationMethod === "sevenrooms";
                 return (
                   <div key={date}>
                     <p className="text-[10px] font-semibold text-stone-500 uppercase tracking-wide mb-1">
                       {formatDate(date)}
                     </p>
                     <div className="flex flex-wrap gap-1">
-                      {dateSlots.map((slot, i) => (
-                        <a
-                          key={`${date}-${slot.time}-${i}`}
-                          href={`${bookUrl}?date=${date}&covers=${slot.partySize}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center px-2 py-1 rounded-md text-xs border bg-white border-stone-200 text-charcoal hover:bg-stone-50 hover:border-stone-300"
-                        >
-                          <span className="font-medium">{formatTime12(slot.time)}</span>
-                        </a>
-                      ))}
+                      {dateSlots.map((slot, i) => {
+                        if (isSR) {
+                          return (
+                            <button
+                              key={`${date}-${slot.time}-${i}`}
+                              onClick={() => onBook({
+                                id: `sr-${restaurant.id}-${date}-${slot.time}`,
+                                venueId: 0,
+                                venueName: restaurant.name,
+                                date,
+                                time: slot.time,
+                                dateTime: `${date}T${slot.time}`,
+                                tableType: "table",
+                                minParty: 1,
+                                maxParty: slot.partySize,
+                                configToken: "",
+                                resyUrl: "",
+                                platform: "sevenrooms",
+                                restaurantId: restaurant.id,
+                                sevenRoomsVenueId: restaurant.sevenRoomsVenueId ?? undefined,
+                              })}
+                              className="inline-flex items-center px-2 py-1 rounded-md text-xs border bg-white border-stone-200 text-charcoal hover:bg-stone-50 hover:border-stone-300"
+                            >
+                              <span className="font-medium">{formatTime12(slot.time)}</span>
+                            </button>
+                          );
+                        }
+                        const otTime = encodeURIComponent(`${date}T${slot.time}:00`);
+                        const otUrl = restaurant.openTableRid
+                          ? `https://www.opentable.com/booking/experiences-availability?rid=${restaurant.openTableRid}&restref=${restaurant.openTableRid}&datetime=${otTime}&covers=${slot.partySize}&lang=en-US`
+                          : `${bookUrl}?date=${date}&covers=${slot.partySize}`;
+                        return (
+                          <a
+                            key={`${date}-${slot.time}-${i}`}
+                            href={otUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center px-2 py-1 rounded-md text-xs border bg-white border-stone-200 text-charcoal hover:bg-stone-50 hover:border-stone-300"
+                          >
+                            <span className="font-medium">{formatTime12(slot.time)}</span>
+                          </a>
+                        );
+                      })}
                     </div>
                   </div>
                 );

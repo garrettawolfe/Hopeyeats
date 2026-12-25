@@ -558,6 +558,11 @@ export interface AvailabilitySlot {
   maxParty: number;
   configToken: string;
   resyUrl: string;
+  // Multi-platform fields
+  platform?: "resy" | "opentable" | "sevenrooms" | "doordash";
+  restaurantId?: string;
+  openTableRid?: number;
+  sevenRoomsVenueId?: string;
 }
 
 // ─── Headers ─────────────────────────────────────────────────────────────────

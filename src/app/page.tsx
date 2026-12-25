@@ -617,6 +617,72 @@ function HomeInner() {
   const handleBook = async (slot: AvailabilitySlot, skipConflictCheck = false) => {
     setBookingInProgress(slot.id);
     try {
+      // OpenTable: open booking page in new tab
+      if (slot.platform === "opentable") {
+        const { buildOpenTableBookingUrl } = await import("@/lib/openTableBooking");
+        const url = buildOpenTableBookingUrl(
+          slot.openTableRid ?? 0,
+          slot.date,
+          slot.time,
+          settings?.partySize ?? 4,
+        );
+        window.open(url, "_blank");
+        setBookingInProgress(null);
+        addToast(`Opening OpenTable for ${slot.venueName}…`, "info", 4000);
+        return;
+      }
+
+      // SevenRooms: book as guest via API
+      if (slot.platform === "sevenrooms") {
+        if (!settings?.guestFirstName || !settings?.guestEmail) {
+          addToast("Add your name & email in Settings → Guest Info to book SevenRooms", "error", 7000);
+          setBookingInProgress(null);
+          return;
+        }
+        const res = await fetch("/api/sevenrooms-book", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            venueId: slot.sevenRoomsVenueId,
+            date: slot.date,
+            time: slot.time,
+            partySize: settings?.partySize ?? 4,
+            firstName: settings.guestFirstName,
+            lastName: settings.guestLastName,
+            email: settings.guestEmail,
+            phone: settings.guestPhone,
+            restaurantName: slot.venueName,
+          }),
+        });
+        const data = await res.json();
+        const log: BookingLog = {
+          id: slot.id,
+          restaurantName: slot.venueName,
+          date: slot.date,
+          time: slot.time,
+          partySize: settings?.partySize ?? 4,
+          status: data.success ? "success" : "failed",
+          error: data.error,
+          timestamp: new Date().toISOString(),
+        };
+        setBookingLog((prev) => [log, ...prev].slice(0, 50));
+        if (data.success) {
+          addToast(`Booked ${slot.venueName} — ${slot.date} at ${slot.time}`, "success", 8000);
+        } else {
+          addToast(`SevenRooms booking failed: ${data.error ?? "Unknown error"}`, "error", 6000);
+        }
+        setBookingInProgress(null);
+        return;
+      }
+
+      // DoorDash: open DoorDash Reservations
+      if (slot.platform === "doordash") {
+        window.open("https://www.doordash.com/consumer/reservations/", "_blank");
+        setBookingInProgress(null);
+        addToast(`Opening DoorDash Reservations for ${slot.venueName}…`, "info", 4000);
+        return;
+      }
+
       const res = await fetch("/api/resy-book", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
