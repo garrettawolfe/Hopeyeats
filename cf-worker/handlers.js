@@ -16,6 +16,7 @@
  * Endpoints (all require the X-API-Key header to equal the RELAY_SECRET secret):
  *   POST /config  — store auth token + preferences + restaurant list
  *   GET  /status  — configuration summary and recent log (no secrets, no ntfy topic)
+ *   POST /fetch   — make one request to Resy for the app and pass the answer back
  *
  * Setup: see README.md. The Worker entry point is worker.js; this file holds
  * the handlers so tests can import them.
@@ -359,6 +360,62 @@ function json(data, status = 200) {
   });
 }
 
+const RESY_HOSTS = new Set(["api.resy.com", "resy.com", "www.resy.com"]);
+const NOT_FORWARDED = new Set(["host", "content-length", "connection", "x-api-key", "accept-encoding"]);
+
+function resyUrl(value) {
+  try {
+    const u = new URL(value);
+    return u.protocol === "https:" && RESY_HOSTS.has(u.hostname) && !u.port && !u.username && !u.password ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Make one request to Resy on the app's behalf and hand the answer back as it
+ * came. Only Resy's own hosts, only GET and POST, nothing stored or logged.
+ */
+async function relayToResy(request) {
+  const body = await request.json().catch(() => null);
+  let target = resyUrl(body && body.url);
+  const method = body && (body.method === "POST" ? "POST" : body.method === "GET" || body.method == null ? "GET" : null);
+  if (!target || !method) return json({ error: "Only GET or POST to Resy's own https addresses can be relayed." }, 400);
+
+  const headers = {};
+  if (body.headers && typeof body.headers === "object") {
+    for (const [name, value] of Object.entries(body.headers)) {
+      if (typeof value === "string" && !NOT_FORWARDED.has(name.toLowerCase()) && !name.toLowerCase().startsWith("cf-")) headers[name] = value;
+    }
+  }
+  const cookies = [];
+  try {
+    let upstream;
+    for (let hop = 0; ; hop++) {
+      upstream = await fetch(target.toString(), {
+        method,
+        headers,
+        body: method === "POST" && typeof body.body === "string" ? body.body : undefined,
+        redirect: "manual",
+        signal: AbortSignal.timeout(20000),
+      });
+      cookies.push(...(upstream.headers.getSetCookie ? upstream.headers.getSetCookie() : []));
+      // Follow a redirect only for a GET, and only while it stays on Resy.
+      const next = method === "GET" && upstream.status >= 301 && upstream.status <= 308 && hop < 3
+        ? resyUrl(new URL(upstream.headers.get("location") || "", target).toString())
+        : null;
+      if (!next) break;
+      target = next;
+    }
+    const out = new Headers({ "x-resy-relay": "upstream", "x-resy-set-cookie": JSON.stringify(cookies), "Cache-Control": "no-store" });
+    const type = upstream.headers.get("content-type");
+    if (type) out.set("content-type", type);
+    return new Response([204, 205, 304].includes(upstream.status) ? null : upstream.body, { status: upstream.status, headers: out });
+  } catch (err) {
+    return json({ error: "Could not reach Resy", detail: err && err.name }, 502);
+  }
+}
+
 function sanitizePrefs(input) {
   const p = input && typeof input === "object" ? input : {};
   const days = Array.isArray(p.preferredDays) ? p.preferredDays.filter((d) => typeof d === "string").slice(0, 7) : [];
@@ -382,6 +439,8 @@ async function handleFetch(request, env) {
   if (!safeEqual(request.headers.get("X-API-Key") ?? "", env.RELAY_SECRET)) {
     return json({ error: "Unauthorized" }, 401);
   }
+
+  if (url.pathname === "/fetch" && request.method === "POST") return relayToResy(request);
 
   if (url.pathname === "/config" && request.method === "POST") {
     const body = await request.json().catch(() => null);

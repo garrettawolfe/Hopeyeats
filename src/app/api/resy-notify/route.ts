@@ -1,3 +1,4 @@
+import { resyFetch } from "@/lib/resyFetch";
 import { NextResponse } from "next/server";
 import { restaurants } from "@/data/restaurants";
 import { requireSession } from "@/lib/auth";
@@ -179,7 +180,7 @@ async function placeNotify(
   if (browserCookies) headers["Cookie"] = browserCookies;
 
   try {
-    const res = await fetch(`${RESY_API_BASE}/3/notify`, {
+    const res = await resyFetch(`${RESY_API_BASE}/3/notify`, {
       method: "POST",
       headers,
       body: formBody,

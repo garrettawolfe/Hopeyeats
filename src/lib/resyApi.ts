@@ -10,6 +10,7 @@
  * - Per-request header variation
  */
 
+import { resyFetch } from "@/lib/resyFetch";
 import { nyForwardDates, nyHour } from "@/lib/nyTime";
 
 const RESY_API_BASE = "https://api.resy.com";
@@ -330,7 +331,7 @@ export async function warmUpImperva(): Promise<void> {
 
   try {
     // Step 1: Hit resy.com to get Imperva cookies for the main domain
-    const r1 = await fetch("https://resy.com", {
+    const r1 = await resyFetch("https://resy.com", {
       method: "GET",
       headers: commonHeaders,
       redirect: "follow",
@@ -341,7 +342,7 @@ export async function warmUpImperva(): Promise<void> {
     // Step 2: Hit api.resy.com to get Imperva cookies for the API domain
     // (may use a different Imperva site ID)
     const cookiesSoFar = getCookieHeader();
-    const r2 = await fetch("https://api.resy.com/3/venue?url_slug=lartusi-ny&location=new-york-ny", {
+    const r2 = await resyFetch("https://api.resy.com/3/venue?url_slug=lartusi-ny&location=new-york-ny", {
       signal: timeoutSignal(),
       method: "GET",
       headers: {
@@ -383,7 +384,7 @@ export async function warmUpVenue(venueUrl: string): Promise<void> {
   const persona = currentPersona;
   try {
     // 1. Hit the restaurant's actual resy.com HTML page
-    const r1 = await fetch(venueUrl, {
+    const r1 = await resyFetch(venueUrl, {
       method: "GET",
       headers: {
         "User-Agent": persona.userAgent,
@@ -404,7 +405,7 @@ export async function warmUpVenue(venueUrl: string): Promise<void> {
     // 2. Hit the API venue endpoint with the page URL as Referer
     const venueRef = parseResyVenueUrl(venueUrl);
     if (!venueRef) return;
-    const r2 = await fetch(`https://api.resy.com/3/venue?url_slug=${encodeURIComponent(venueRef.slug)}&location=${encodeURIComponent(venueRef.city)}`, {
+    const r2 = await resyFetch(`https://api.resy.com/3/venue?url_slug=${encodeURIComponent(venueRef.slug)}&location=${encodeURIComponent(venueRef.city)}`, {
       method: "GET",
       signal: timeoutSignal(),
       headers: {
@@ -613,7 +614,7 @@ export async function findAvailabilityDetailed(
 
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await resyFetch(url, {
       method: "POST",
       headers,
       body,
@@ -703,7 +704,7 @@ export async function resolveVenueId(venueUrl: string): Promise<number | null> {
   rateLimitState.totalRequests++;
 
   try {
-    const response = await fetch(`${RESY_API_BASE}/3/venue?${params}`, {
+    const response = await resyFetch(`${RESY_API_BASE}/3/venue?${params}`, {
       method: "GET",
       headers: buildHeaders(),
       signal: timeoutSignal(),
@@ -811,7 +812,7 @@ export async function fetchVenueCalendar(
 
   let response: Response;
   try {
-    response = await fetch(`${RESY_API_BASE}/4/venue/calendar?${params}`, {
+    response = await resyFetch(`${RESY_API_BASE}/4/venue/calendar?${params}`, {
       method: "GET",
       headers: buildHeaders(authToken),
       signal: timeoutSignal(),

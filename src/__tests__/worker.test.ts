@@ -157,6 +157,51 @@ describe("worker HTTP endpoints", () => {
     expect((await handleFetch(req("/snipe", { method: "POST", key: "s3cret-value", body: "{}" }), env)).status).toBe(404);
   });
 
+  describe("POST /fetch", () => {
+    const env = { RESY_KV: new FakeWorkerKV(), RELAY_SECRET: "s3cret-value" };
+    const relay = (payload: unknown, key = "s3cret-value") => handleFetch(req("/fetch", { method: "POST", key, body: JSON.stringify(payload) }), env);
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("needs the key and only talks to Resy", async () => {
+      const upstream = vi.fn();
+      vi.stubGlobal("fetch", upstream);
+      expect((await relay({ url: "https://api.resy.com/4/find" }, "wrong")).status).toBe(401);
+      for (const url of ["https://example.com/", "http://api.resy.com/x", "https://api.resy.com.evil.io/", "https://api.resy.com:8443/", "https://user@api.resy.com/", "nonsense"]) {
+        expect((await relay({ url })).status, url).toBe(400);
+      }
+      expect((await relay({ url: "https://api.resy.com/3/book", method: "DELETE" })).status).toBe(400);
+      expect(upstream).not.toHaveBeenCalled();
+    });
+
+    it("passes the request on and Resy's answer back, with cookies, without our key", async () => {
+      const upstream = vi.fn(async () => {
+        const h = new Headers({ "content-type": "application/json" });
+        h.append("set-cookie", "incap_ses=abc; Max-Age=60");
+        return new Response('{"ok":1}', { status: 500, headers: h });
+      });
+      vi.stubGlobal("fetch", upstream);
+      const res = await relay({ url: "https://api.resy.com/3/book", method: "POST", headers: { Authorization: "ResyAPI x", "X-API-Key": "leak", Host: "evil" }, body: "a=1" });
+      expect(res.status).toBe(500);
+      expect(res.headers.get("x-resy-relay")).toBe("upstream");
+      expect(JSON.parse(res.headers.get("x-resy-set-cookie")!)).toEqual(["incap_ses=abc; Max-Age=60"]);
+      expect(await res.text()).toBe('{"ok":1}');
+      const [url, init] = upstream.mock.calls[0] as unknown as [string, { method: string; headers: Record<string, string>; body: string }];
+      expect(url).toBe("https://api.resy.com/3/book");
+      expect(init).toMatchObject({ method: "POST", body: "a=1", headers: { Authorization: "ResyAPI x" } });
+      expect(Object.keys(init.headers)).toEqual(["Authorization"]);
+    });
+
+    it("does not follow a redirect that leaves Resy, and reports its own failures as such", async () => {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 302, headers: { location: "https://evil.example/" } })));
+      expect((await relay({ url: "https://resy.com/" })).status).toBe(302);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("down"); }));
+      const failed = await relay({ url: "https://api.resy.com/2/user" });
+      expect(failed.status).toBe(502);
+      expect(failed.headers.get("x-resy-relay")).toBeNull();
+    });
+  });
+
   it("stores config, rejects restaurants with unknown timing, and /status reveals no token or ntfy topic", async () => {
     const env = { RESY_KV: new FakeWorkerKV(), RELAY_SECRET: "s3cret-value" };
     const res = await handleFetch(req("/config", {

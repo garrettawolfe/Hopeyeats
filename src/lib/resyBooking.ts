@@ -11,6 +11,7 @@
  * caller's own Resy token.
  */
 
+import { resyFetch } from "@/lib/resyFetch";
 import { createHash } from "node:crypto";
 import { getCookieHeader, warmUpImperva } from "@/lib/resyApi";
 import { nyDateString, nyTimeString } from "@/lib/nyTime";
@@ -88,7 +89,7 @@ export async function validateResyToken(
   authToken: string,
 ): Promise<ResyAuthTokens | { error: string; /** true only when Resy itself said the token is bad */ invalid: boolean }> {
   try {
-    const response = await fetch(`${RESY_API_BASE}/2/user`, {
+    const response = await resyFetch(`${RESY_API_BASE}/2/user`, {
       method: "GET",
       signal: AbortSignal.timeout(8_000),
       headers: {
@@ -207,7 +208,7 @@ export async function resyLogin(
 ): Promise<ResyAuthTokens | { error: string } | null> {
   try {
     // Try JSON body first (Resy's current API format)
-    let response = await fetch(`${RESY_API_BASE}/3/auth/password`, {
+    let response = await resyFetch(`${RESY_API_BASE}/3/auth/password`, {
       method: "POST",
       headers: {
         Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
@@ -223,7 +224,7 @@ export async function resyLogin(
     if (response.status === 500) {
       console.log("[ResyAuth] JSON body returned 500, trying form-urlencoded...");
       const formBody = new URLSearchParams({ email, password });
-      response = await fetch(`${RESY_API_BASE}/3/auth/password`, {
+      response = await resyFetch(`${RESY_API_BASE}/3/auth/password`, {
         method: "POST",
         headers: {
           Authorization: `ResyAPI api_key="${RESY_API_KEY}"`,
@@ -239,7 +240,7 @@ export async function resyLogin(
     // If still 500, try the legacy API key
     if (response.status === 500) {
       console.log("[ResyAuth] Trying legacy API key...");
-      response = await fetch(`${RESY_API_BASE}/3/auth/password`, {
+      response = await resyFetch(`${RESY_API_BASE}/3/auth/password`, {
         method: "POST",
         headers: {
           Authorization: 'ResyAPI api_key="youarewhereyoueat"',
@@ -311,7 +312,7 @@ export async function getSlotDetails(
     const headers = buildAuthHeaders(authToken, true);
     headers["Content-Type"] = "application/json";
 
-    const response = await fetch(`${RESY_API_BASE}/3/details`, {
+    const response = await resyFetch(`${RESY_API_BASE}/3/details`, {
       method: "POST",
       signal: AbortSignal.timeout(10_000),
       headers,
@@ -380,7 +381,7 @@ export async function bookReservation(
       source_id: "resy.com-venue-details",
     });
 
-    const response = await fetch(`${RESY_API_BASE}/3/book`, {
+    const response = await resyFetch(`${RESY_API_BASE}/3/book`, {
       method: "POST",
       signal: AbortSignal.timeout(20_000),
       headers: buildAuthHeaders(authToken, true),
@@ -518,7 +519,7 @@ export async function lookupExistingReservations(
   }
 
   try {
-    const response = await fetch(`${RESY_API_BASE}/3/user/reservations`, {
+    const response = await resyFetch(`${RESY_API_BASE}/3/user/reservations`, {
       method: "GET",
       signal: AbortSignal.timeout(8_000),
       headers: {

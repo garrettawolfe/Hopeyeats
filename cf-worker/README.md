@@ -51,6 +51,8 @@ the Worker only knows what was last synced. Sync with nothing ticked to turn it 
 
 All require the `X-API-Key` header to equal `RELAY_SECRET`.
 
+`POST /fetch` makes one GET or POST to Resy (`api.resy.com` / `resy.com` only) for the app and returns Resy's answer unchanged. The app uses it for all Resy traffic when `RESY_VIA_WORKER=1`, because Resy refuses the Railway server's address. Nothing is stored or logged.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/config` | Store Resy token, payment method id, preferences and restaurants |

@@ -61,6 +61,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `auth.ts` | Password check, signed tokens, `requireSession`, sync tokens, login throttle, `sealSecret`/`openSecret` |
 | `nyTime.ts` | New York dates, DST-correct `zonedTimeToUtc`, `nextDropInstant`, `diningDateForNextDrop`, `parseBookingTimeTo24`. Use these instead of `toISOString()` or fixed UTC offsets. |
 | `appUrl.ts` | `getPublicAppUrl()` (`APP_URL` → `RAILWAY_PUBLIC_DOMAIN`; throws in production otherwise), `isSafeOutboundUrl()` |
+| `resyFetch.ts` | The one door to Resy. With `RESY_VIA_WORKER=1` every Resy request is made by the owner's Cloudflare Worker (`POST /fetch`), because Resy refuses Railway's address but accepts Cloudflare's. One fixed route: if Resy refuses that too, say so and stop. Never call `fetch` on a Resy URL directly. |
 | `resyApi.ts` | Resy read client: `findAvailabilityDetailed`, `fetchVenueCalendar`, `checkVenueAvailability` — each returns an explicit outcome (`blocked`, `rate_limited`, `venue_not_found`, `error`) rather than an empty list |
 | `resyBooking.ts` | `validateResyToken`, `getSlotDetails`, `bookReservation` (flags `uncertain` outcomes), reservation lookup and meal-period conflicts |
 | `resyMonitor.ts` | Per-client snapshot diffing. `updateSnapshot` must not be called for a failed check. |
@@ -119,7 +120,7 @@ UI checks are done with Playwright against a local production build (`APP_PASSWO
 
 ## Environment variables
 
-See `.env.local.example`. Required: `APP_PASSWORD`. For scheduled snipes: `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY`, and `APP_URL` unless `RAILWAY_PUBLIC_DOMAIN` is present. Optional: `SESSION_SECRET`, `QSTASH_URL`, `RESY_RELAY_URL`, `RESY_RELAY_SECRET`.
+See `.env.local.example`. Required: `APP_PASSWORD`. For scheduled snipes: `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY`, and `APP_URL` unless `RAILWAY_PUBLIC_DOMAIN` is present. Optional: `SESSION_SECRET`, `QSTASH_URL`, `RESY_RELAY_URL`, `RESY_RELAY_SECRET`, `RESY_VIA_WORKER`.
 
 Resy tokens, ntfy topics and webhook URLs are entered in the app and kept in the browser's localStorage. Turning on background alerts also stores the ntfy topic and dining preferences in Redis.
 
