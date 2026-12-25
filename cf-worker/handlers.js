@@ -140,7 +140,8 @@ async function fetchReservations(authToken) {
   try {
     const res = await fetch(`${RESY_API_BASE}/3/user/reservations`, { headers: resyHeaders(authToken), signal: timeout() });
     if (!res.ok) return { known: false, status: res.status };
-    return { known: true, reservations: parseReservations(await res.json()) };
+    const reservations = parseReservations(await res.json());
+    return reservations ? { known: true, reservations } : { known: false, status: res.status };
   } catch {
     return { known: false, status: 0 };
   }
@@ -280,6 +281,8 @@ async function handleCron(env, now = new Date()) {
     const targetDate = addDays(dropDate(now, restaurant.dropMinutes), restaurant.advanceDays);
     const doneKey = `done:${restaurant.resyVenueId}:${targetDate}`;
     if (await env.RESY_KV.get(doneKey).catch(() => null)) continue;
+    // An unanswered booking request for this evening, at any restaurant, blocks the whole date.
+    if (await env.RESY_KV.get(`hold:${targetDate}`).catch(() => null)) continue;
 
     const window = windowForDate(targetDate, prefs);
     if (!window) {
@@ -334,6 +337,7 @@ async function handleCron(env, now = new Date()) {
   for (const item of results) {
     if (!item) continue;
     const { d, result } = item;
+    if (result.uncertain) await env.RESY_KV.put(`hold:${d.targetDate}`, "uncertain", { expirationTtl: 86400 }).catch(() => {});
     if (result.success || result.uncertain) {
       // Never try this venue+date again, including when the outcome is unknown.
       await env.RESY_KV.put(d.doneKey, result.success ? "booked" : "uncertain", { expirationTtl: 86400 * 90 }).catch(() => {});

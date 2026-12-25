@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { restaurants } from "@/data/restaurants";
 import { requireSession } from "@/lib/auth";
+import { accountKeyFor, bookingLock, type BookingLock } from "@/lib/bookingLock";
 import { addDays, nyDateString } from "@/lib/nyTime";
 import {
   checkVenueAvailability,
@@ -245,7 +246,7 @@ export async function POST(request: Request) {
     // Auto-book needs a validated Resy login with a card. Nothing is cached per
     // server: this is the caller's own token, checked on this request.
     const wantsAutoBook = Boolean(authToken && autoBookIds && autoBookIds.length > 0);
-    let autoBook: { authToken: string; paymentMethodId: number } | null = null;
+    let autoBook: { authToken: string; paymentMethodId: number; lock: BookingLock } | null = null;
     let autoBookProblem: string | null = null;
     if (wantsAutoBook) {
       const accountKey = createHash("sha256").update(authToken!).digest("hex");
@@ -257,7 +258,8 @@ export async function POST(request: Request) {
         const validated = await validateResyToken(authToken!).catch(() => ({ error: "validation failed", invalid: false as const }));
         if ("error" in validated) autoBookProblem = `Resy login could not be confirmed (${validated.error})`;
         else if (validated.paymentMethodId == null) autoBookProblem = "Resy account has no payment method";
-        else autoBook = { authToken: authToken!, paymentMethodId: validated.paymentMethodId };
+        else if (!validated.accountId) autoBookProblem = "Resy did not say which account this login belongs to, so a double booking could not be ruled out";
+        else autoBook = { authToken: authToken!, paymentMethodId: validated.paymentMethodId, lock: bookingLock(accountKeyFor(validated.accountId)) };
       }
     }
 
@@ -454,7 +456,15 @@ export async function POST(request: Request) {
                 lastError = details.error;
                 continue;
               }
+              const claim = await autoBook.lock.acquire(slot.date);
+              if (!claim.ok) {
+                lastError = claim.state === "uncertain"
+                  ? `an earlier booking request for ${slot.date} never got a clear answer — check Resy; auto-book will not book that date again today`
+                  : `another booking for ${slot.date} on this Resy account is in progress or was just made`;
+                continue;
+              }
               const result = await bookReservation(autoBook.authToken, details.bookToken, autoBook.paymentMethodId);
+              await autoBook.lock.settle(slot.date, result.success ? "booked" : result.uncertain ? "uncertain" : "rejected");
               invalidateReservationCache(autoBook.authToken);
               if (result.success) {
                 booked = true;

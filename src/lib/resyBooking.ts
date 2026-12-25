@@ -13,7 +13,7 @@
 
 import { createHash } from "node:crypto";
 import { getCookieHeader, warmUpImperva } from "@/lib/resyApi";
-import { nyDateString } from "@/lib/nyTime";
+import { nyDateString, nyTimeString } from "@/lib/nyTime";
 
 const RESY_API_BASE = "https://api.resy.com";
 const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
@@ -22,6 +22,8 @@ const RESY_API_KEY = "VbWk7s3L4KiK5fzlO7JD3Q5EYolJI7n5";
 
 export interface ResyAuthTokens {
   authToken: string;
+  /** Resy's own id (or email) for the account; null if the reply had neither */
+  accountId: string | null;
   paymentMethodId: number | null;
   firstName: string;
   lastName: string;
@@ -61,6 +63,12 @@ export interface SlotDetailsError {
 
 function tokenKey(authToken: string): string {
   return createHash("sha256").update(authToken).digest("hex").slice(0, 24);
+}
+
+function accountIdFrom(id: unknown, email: unknown): string | null {
+  if ((typeof id === "number" || typeof id === "string") && String(id).trim()) return `id:${String(id).trim()}`;
+  if (typeof email === "string" && email.trim()) return `email:${email.trim().toLowerCase()}`;
+  return null;
 }
 
 /** Small bounded per-token cache helper (token hash → value with expiry). */
@@ -116,11 +124,9 @@ export async function validateResyToken(
       firstName: data.first_name ?? data.bio?.first_name ?? "",
       lastName: data.last_name ?? data.bio?.last_name ?? "",
       email: data.em_address ?? data.bio?.em_address ?? "",
+      accountId: accountIdFrom(data.id ?? data.user_id, data.em_address ?? data.bio?.em_address),
     };
 
-    if (result.paymentMethodId != null) {
-      boundedSet(paymentMethodCache, tokenKey(authToken), result.paymentMethodId);
-    }
     return result;
   } catch (err) {
     console.error("[ResyAuth] Token validation error:", err instanceof Error ? err.message : err);
@@ -274,11 +280,9 @@ export async function resyLogin(
       firstName: data.first_name ?? data.FirstName ?? "",
       lastName: data.last_name ?? data.LastName ?? "",
       email: data.em_address ?? data.email ?? email,
+      accountId: accountIdFrom(data.id ?? data.user_id, data.em_address ?? data.email ?? email),
     };
 
-    if (result.paymentMethodId != null) {
-      boundedSet(paymentMethodCache, tokenKey(authToken), result.paymentMethodId);
-    }
     return result;
   } catch (err) {
     console.error("[ResyAuth] Login error:", err);
@@ -454,6 +458,16 @@ export interface ReservationLookup {
   known: boolean;
 }
 
+/** [date, time] in New York. A timestamp with a zone is converted; one without is already local. */
+function localWhen(when: string): [string, string] {
+  if (/[ T]\d{2}:\d{2}.*(Z|[+-]\d{2}:?\d{2})$/i.test(when)) {
+    const instant = new Date(when.replace(" ", "T"));
+    if (!Number.isNaN(instant.getTime())) return [nyDateString(instant), nyTimeString(instant)];
+  }
+  const m = when.match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?/);
+  return [m?.[1] ?? "", m?.[2] ?? ""];
+}
+
 /**
  * Parse Resy's /3/user/reservations payload (shape varies by API version).
  * Returns null when the payload is not a recognisable reservation list: an
@@ -466,9 +480,10 @@ export function parseReservations(data: unknown): ExistingReservation[] | null {
   for (const raw of items as Array<Record<string, any>>) { // eslint-disable-line @typescript-eslint/no-explicit-any
     if (!raw || typeof raw !== "object") return null;
     const when = typeof raw.when === "string" ? raw.when : "";
-    const m = when.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/);
-    const date = m ? m[1] : typeof raw.day === "string" ? raw.day.slice(0, 10) : when.slice(0, 10);
-    const time = m ? m[2] : typeof raw.time_slot === "string" ? raw.time_slot.slice(0, 5) : "";
+    const [whenDate, whenTime] = localWhen(when);
+    // `day` / `time_slot` are the restaurant's own wall-clock values; `when` may be UTC.
+    const date = typeof raw.day === "string" && raw.day ? raw.day.slice(0, 10) : whenDate;
+    const time = typeof raw.time_slot === "string" && raw.time_slot ? raw.time_slot.slice(0, 5) : whenTime;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null; // cannot place it on a day: do not pretend we understood
     const venueRaw = raw.venue?.id?.resy ?? raw.venue?.id ?? raw.venue_id ?? 0;
     reservations.push({
@@ -534,11 +549,6 @@ export async function lookupExistingReservations(
   }
 }
 
-/** Convenience wrapper for interactive flows that tolerate an unknown answer. */
-export async function fetchExistingReservations(authToken: string): Promise<ExistingReservation[]> {
-  return (await lookupExistingReservations(authToken)).reservations;
-}
-
 /**
  * Determine the meal period for a given time (HH:MM format).
  * - Breakfast: before 11:00
@@ -564,8 +574,9 @@ export function findMealConflict(
   if (!time) return null;
   const proposedMeal = getMealPeriod(time);
   for (const res of existing) {
-    if (res.date !== date || !res.time) continue;
-    if (getMealPeriod(res.time) === proposedMeal) return res;
+    if (res.date !== date) continue;
+    // A reservation whose time is unknown might be this meal: treat it as a conflict.
+    if (!res.time || getMealPeriod(res.time) === proposedMeal) return res;
   }
   return null;
 }
@@ -578,21 +589,7 @@ export function hasTimeConflict(
   return findMealConflict(existing, date, time) !== null;
 }
 
-// ─── Payment Method Pre-Caching ────────────────────────────────────────────
-
-/** token hash → payment method id. Never shared between accounts. */
-const paymentMethodCache = new Map<string, number>();
-
-export async function prefetchPaymentMethod(authToken: string): Promise<number | null> {
-  const cached = paymentMethodCache.get(tokenKey(authToken));
-  if (cached != null) return cached;
-  const validated = await validateResyToken(authToken);
-  if ("error" in validated) return null;
-  return validated.paymentMethodId;
-}
-
-/** Test helper: drop all per-token caches. */
+/** Test helper: drop the per-token cache. */
 export function _resetResyCaches(): void {
-  paymentMethodCache.clear();
   reservationCache.clear();
 }

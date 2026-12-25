@@ -27,14 +27,12 @@ vi.mock("@/lib/qstash", () => ({
 }));
 
 const validateResyToken = vi.fn();
-const prefetchPaymentMethod = vi.fn();
 const bookReservation = vi.fn();
 const getSlotDetails = vi.fn();
 const lookupExistingReservations = vi.fn();
 vi.mock("@/lib/resyBooking", async (orig) => ({
   ...(await orig<typeof import("@/lib/resyBooking")>()),
   validateResyToken: (...a: unknown[]) => validateResyToken(...a),
-  prefetchPaymentMethod: (...a: unknown[]) => prefetchPaymentMethod(...a),
   bookReservation: (...a: unknown[]) => bookReservation(...a),
   getSlotDetails: (...a: unknown[]) => getSlotDetails(...a),
   lookupExistingReservations: (...a: unknown[]) => lookupExistingReservations(...a),
@@ -104,8 +102,7 @@ beforeEach(() => {
   signatureValid = true;
   publishJSON.mockReset().mockResolvedValue({ messageId: "msg_1" });
   deleteMessage.mockReset().mockResolvedValue(undefined);
-  validateResyToken.mockReset().mockResolvedValue({ authToken: "resy-secret-token-123", paymentMethodId: 42, firstName: "H", lastName: "Y", email: "" });
-  prefetchPaymentMethod.mockReset().mockResolvedValue(42);
+  validateResyToken.mockReset().mockResolvedValue({ authToken: "resy-secret-token-123", paymentMethodId: 42, firstName: "H", lastName: "Y", email: "", accountId: "id:1" });
   bookReservation.mockReset().mockResolvedValue({ success: true, reservationId: "R1" });
   getSlotDetails.mockReset().mockResolvedValue({ bookToken: "bt" });
   lookupExistingReservations.mockReset().mockResolvedValue({ reservations: [], known: true });
@@ -299,7 +296,7 @@ describe("POST /api/scheduled-snipes", () => {
     const { POST } = await import("../app/api/scheduled-snipes/route");
     validateResyToken.mockResolvedValueOnce({ error: "expired", invalid: true });
     expect((await POST(apiRequest("POST", "Hope", validBody()))).status).toBe(400);
-    validateResyToken.mockResolvedValueOnce({ authToken: "t", paymentMethodId: null, firstName: "", lastName: "", email: "" });
+    validateResyToken.mockResolvedValueOnce({ authToken: "t", paymentMethodId: null, firstName: "", lastName: "", email: "", accountId: "id:1" });
     expect((await POST(apiRequest("POST", "Hope", validBody()))).status).toBe(400);
     expect(publishJSON).not.toHaveBeenCalled();
   });

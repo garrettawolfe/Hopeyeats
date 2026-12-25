@@ -65,6 +65,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `resyBooking.ts` | `validateResyToken`, `getSlotDetails`, `bookReservation` (flags `uncertain` outcomes), reservation lookup and meal-period conflicts |
 | `resyMonitor.ts` | Per-client snapshot diffing. `updateSnapshot` must not be called for a failed check. |
 | `slotSelection.ts` / `slotFilters.ts` | What counts as an acceptable slot (shared by browser and server). Unattended booking requires explicit days and a bounded window. |
+| `bookingLock.ts` | Per-account, per-date booking lock shared by snipes, auto-book and tap-to-book |
 | `snipeRunner.ts` | The snipe loop (pure, dependency-injected, heavily tested) |
 | `snipeStore.ts` / `snipeValidation.ts` | Snipes in Redis (one hash field each, atomic run claim), request validation |
 | `externalMonitor.ts` | SevenRooms / OpenTable URLs, parsers, outcome roll-up |
@@ -97,6 +98,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 ## Key invariants
 
 - A failed or blocked check is never presented as "no availability", in data or in UI copy.
+- **Every `/3/book` call in the app must first `acquire` the account+date lock from `src/lib/bookingLock.ts` and then `settle` it.** The key is Resy's account id, not the token. An unclear outcome blocks unattended booking for that evening for a day. The Cloudflare Worker does not share this lock (it only re-reads reservations just before booking), so do not use it and a scheduled snipe for the same evening.
 - At most one booking per snipe run / per Worker drop / per auto-book restaurant; an unclear `/3/book` response stops further attempts until Resy's reservation list answers.
 - Nothing is defaulted for unknown restaurant data: no drop time ⇒ cannot be synced to the Worker; no time window ⇒ nothing is auto-booked.
 - Identifiers in `src/data/restaurants.ts` must be verified against the platform (see `npm run verify:venues`) — never guessed. `src/data/verification.ts` records what was checked and how.

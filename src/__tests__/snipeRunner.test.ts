@@ -26,6 +26,7 @@ interface World {
   calls: { find: number; details: string[]; book: string[]; reservations: number };
   clock: number;
   cancelled: boolean;
+  settled: string[];
 }
 
 function makeWorld(partial: Partial<World> = {}): World {
@@ -38,6 +39,7 @@ function makeWorld(partial: Partial<World> = {}): World {
     calls: { find: 0, details: [], book: [], reservations: 0 },
     clock: 1_000_000,
     cancelled: false,
+    settled: [],
     ...partial,
   };
 }
@@ -70,6 +72,10 @@ function depsFor(w: World, pairCount = 1): SnipeDeps {
       w.clock += ms;
     },
     shouldAbort: async () => w.cancelled,
+    claimDate: async () => true,
+    settleDate: async (date, outcome) => {
+      w.settled.push(`${date}:${outcome}`);
+    },
   };
 }
 
@@ -269,7 +275,26 @@ describe("runSnipe", () => {
     const out = await runSnipe(params(w), d);
     expect(out.booked).toBe(false);
     expect(w.calls.book).toHaveLength(0);
-    expect(out.summary).toMatch(/another snipe/);
+    expect(out.summary).toMatch(/another booking for 2026-02-13/);
+  });
+
+  it("books after a competing attempt for the same evening is refused", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]] });
+    const d = depsFor(w);
+    let tries = 0;
+    d.claimDate = async () => ++tries > 2;
+    expect((await runSnipe(params(w), d)).booked).toBe(true);
+    expect(w.calls.book).toHaveLength(1);
+    expect(w.settled).toEqual(["2026-02-13:booked"]);
+  });
+
+  it("survives one failed re-read of the reservations", async () => {
+    const w = makeWorld({ findResult: FOUND, rounds: [[slot(418, "2026-02-13", "19:00")]] });
+    const d = depsFor(w);
+    let n = 0;
+    d.reservations = async () => ({ reservations: [], known: ![2, 3].includes(++n) });
+    expect((await runSnipe(params(w), d)).booked).toBe(true);
+    expect(w.calls.book).toHaveLength(1);
   });
 
   it("checks for cancellation right after the pre-drop wait", async () => {

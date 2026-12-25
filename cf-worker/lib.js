@@ -133,15 +133,38 @@ export function rankSlotsInWindow(slots, window) {
     .map((x) => x.s);
 }
 
-/** Normalise Resy's /3/user/reservations payload to [{ venueId, date, time }]. */
+/** [date, time] in New York. A timestamp with a zone is converted; one without is already local. */
+function localWhen(when) {
+  if (/[ T]\d{2}:\d{2}.*(Z|[+-]\d{2}:?\d{2})$/i.test(when)) {
+    const instant = new Date(when.replace(" ", "T"));
+    if (!Number.isNaN(instant.getTime())) {
+      const p = nyParts(instant);
+      return [nyDate(instant), `${pad(p.hour)}:${pad(p.minute)}`];
+    }
+  }
+  const m = when.match(/^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?/);
+  return m ? [m[1], m[2] || ""] : ["", ""];
+}
+
+/**
+ * Normalise Resy's /3/user/reservations payload to [{ venueId, date, time }].
+ * Returns null for any shape it does not recognise: an unreadable answer must
+ * never be mistaken for "no reservations". Mirrors src/lib/resyBooking.ts.
+ */
 export function parseReservations(data) {
-  const items = Array.isArray(data) ? data : Array.isArray(data && data.reservations) ? data.reservations : [];
-  return items.map((item) => {
-    const when = typeof item.when === "string" ? item.when : "";
-    const [d, t] = when.includes(" ") ? when.split(" ") : [item.day || when, item.time_slot || ""];
+  const items = Array.isArray(data) ? data : data && data.reservations;
+  if (!Array.isArray(items)) return null;
+  const out = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") return null;
+    const [whenDate, whenTime] = localWhen(typeof item.when === "string" ? item.when : "");
+    const date = typeof item.day === "string" && item.day ? item.day.slice(0, 10) : whenDate;
+    const time = typeof item.time_slot === "string" && item.time_slot ? item.time_slot.slice(0, 5) : whenTime;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
     const venueId = (item.venue && item.venue.id && (item.venue.id.resy ?? item.venue.id)) ?? item.venue_id ?? 0;
-    return { venueId: Number(venueId) || 0, date: String(d || ""), time: String(t || "").slice(0, 5) };
-  });
+    out.push({ venueId: Number(venueId) || 0, date, time });
+  }
+  return out;
 }
 
 const mealPeriod = (minutes) => (minutes < 11 * 60 ? "breakfast" : minutes < 16 * 60 ? "lunch" : "dinner");
@@ -156,7 +179,8 @@ export function bookingConflict(reservations, venueId, date, time) {
     if (r.date !== date) continue;
     if (r.venueId === venueId) return "already booked at this restaurant on this date";
     const existing = parseHHMM(r.time);
-    if (proposed !== null && existing !== null && mealPeriod(proposed) === mealPeriod(existing)) {
+    // A reservation whose time is unknown might be this meal: treat it as a conflict.
+    if (proposed !== null && (existing === null || mealPeriod(proposed) === mealPeriod(existing))) {
       return `already have a ${mealPeriod(proposed)} reservation on this date`;
     }
   }

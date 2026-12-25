@@ -55,10 +55,12 @@ export interface SnipeDeps {
   /** Called after the pre-drop wait and every few seconds; return true to stop (e.g. the snipe was cancelled). */
   shouldAbort?: () => Promise<boolean>;
   /**
-   * Take a short cross-process lock for booking this account on this date.
-   * Return false if another run (another snipe) already holds it.
+   * Take the shared lock for booking this account on this date. Returns false
+   * while another snipe, auto-book or a tap holds it, or left it unresolved.
    */
-  claimDate?: (date: string) => Promise<boolean>;
+  claimDate: (date: string) => Promise<boolean>;
+  /** Report how the booking request ended, so the lock is kept or freed. */
+  settleDate: (date: string, outcome: "booked" | "uncertain" | "rejected") => Promise<void>;
   log?: (msg: string) => void;
 }
 
@@ -149,7 +151,7 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
     for (const r of lookup.reservations) {
       if (r.date !== date) continue;
       if (r.venueId === venueId) return `already booked at ${r.venue || "this restaurant"} on ${date}`;
-      if (r.time && getMealPeriod(r.time) === getMealPeriod(time)) {
+      if (!r.time || getMealPeriod(r.time) === getMealPeriod(time)) {
         return `already have ${getMealPeriod(time)} at ${r.venue || "another restaurant"} on ${date}`;
       }
     }
@@ -183,7 +185,8 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
   }
 
   const failedTokens = new Set<string>();
-  const claimedDates = new Set<string>();
+  let unreadableRounds = 0;
+  let dateBusy: string | null = null;
   let lastAbortCheck = deps.now();
 
   while (deps.now() < params.deadlineMs) {
@@ -256,12 +259,16 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
             }
           }),
         ),
-        deps.reservations(params.authToken, true),
+        deps.reservations(params.authToken, true).then((r) => (r.known ? r : deps.reservations(params.authToken, true))),
       ]);
       if (!fresh.known) {
-        return finish({ summary: "Stopped — tables appeared, but your existing reservations could not be re-read just before booking. Nothing was booked." });
+        // Never book blind, but one bad answer must not end the snipe either.
+        unreadableRounds++;
+        await deps.sleep(POLL_PAUSE_MS);
+        continue;
       }
       lookup = fresh;
+      let conflictSeen: string | null = null;
 
       for (const { c, details } of held) {
         if ("error" in details) {
@@ -271,16 +278,17 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
         }
         const conflict = conflictsWith(c.target.resyVenueId, c.date, c.slot.time);
         if (conflict) {
-          return finish({ summary: `Stopped — ${conflict} (booked elsewhere while this snipe was running).` });
+          conflictSeen = conflict;
+          continue;
         }
-        if (deps.claimDate && !claimedDates.has(c.date)) {
-          if (!(await deps.claimDate(c.date))) {
-            return finish({ summary: `Stopped — another snipe is already booking ${c.date} on this Resy account.` });
-          }
-          claimedDates.add(c.date);
+        if (!(await deps.claimDate(c.date))) {
+          // Another booking for this evening is in flight. It may yet be refused, so keep polling.
+          dateBusy = c.date;
+          continue;
         }
 
         const result = await deps.book(params.authToken, details.bookToken, params.paymentMethodId);
+        await deps.settleDate(c.date, result.success ? "booked" : result.uncertain ? "uncertain" : "rejected");
         if (result.success) {
           return finish({
             booked: true,
@@ -304,6 +312,7 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
           const after = await deps.reservations(params.authToken, true);
           const landed = after.known ? after.reservations.find((r) => r.venueId === c.target.resyVenueId && r.date === c.date) : undefined;
           if (landed) {
+            await deps.settleDate(c.date, "booked");
             return finish({
               booked: true,
               booking: {
@@ -324,6 +333,13 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
 
         counts.bookFailed++;
       }
+
+      if (conflictSeen) {
+        pairs = pairs.filter(({ target, date }) => params.preferredTimes.some((t) => conflictsWith(target.resyVenueId, date, t) === null));
+        if (pairs.length === 0) {
+          return finish({ summary: `Stopped — ${conflictSeen} (booked elsewhere while this snipe was running).` });
+        }
+      }
     }
 
     if (deps.now() < params.deadlineMs) {
@@ -334,5 +350,11 @@ export async function runSnipe(params: SnipeParams, deps: SnipeDeps): Promise<Sn
   }
 
   const elapsedMs = deps.now() - startedAt;
+  if (dateBusy) {
+    return finish({ summary: `No booking — another booking for ${dateBusy} on this Resy account was in progress or never got a clear answer. Check Resy.` });
+  }
+  if (unreadableRounds > 0) {
+    return finish({ summary: `No booking — tables appeared, but your existing reservations could not be read just before booking (${unreadableRounds} time${unreadableRounds === 1 ? "" : "s"}), so nothing was booked.` });
+  }
   return finish({ summary: describeNoBooking(counts, attempts, elapsedMs) });
 }

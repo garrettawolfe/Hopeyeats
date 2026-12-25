@@ -29,6 +29,11 @@ export class FakeKV implements KV {
     }
     return n;
   }
+  /** Supports the one script the app uses: delete the key if it still holds the given value. */
+  async eval(_script: string, keys: string[], args: string[]): Promise<unknown> {
+    await this.tick();
+    return this.strings.get(keys[0]) === args[0] && this.strings.delete(keys[0]) ? 1 : 0;
+  }
   async hget<T>(key: string, field: string): Promise<T | null> {
     await this.tick();
     const h = this.hashes.get(key);

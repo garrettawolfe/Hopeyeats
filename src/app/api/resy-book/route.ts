@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { requireSession } from "@/lib/auth";
+import { accountKeyFor, bookingLock } from "@/lib/bookingLock";
 import {
   bookReservation,
   findMealConflict,
@@ -8,7 +9,7 @@ import {
   getSlotDetails,
   invalidateReservationCache,
   lookupExistingReservations,
-  prefetchPaymentMethod,
+  validateResyToken,
 } from "@/lib/resyBooking";
 
 /** Accounts with an interactive booking in flight, so a double click (or two tabs) cannot book twice. */
@@ -22,7 +23,8 @@ const inFlight = new Set<string>();
  *
  * The Resy token must come with the request; there is no server-side fallback
  * account. If the account already has a reservation in the same meal period
- * that day, answers 409 { conflict: true, ... } unless skipConflictCheck is set.
+ * that day, or that cannot be checked, answers 409 { conflict: true, ... } unless
+ * skipConflictCheck is set.
  */
 export async function POST(request: Request) {
   const session = requireSession(request);
@@ -59,16 +61,29 @@ export async function POST(request: Request) {
     }
     inFlight.add(lockKey);
 
-    const paymentMethodId = await prefetchPaymentMethod(authToken);
-    if (!paymentMethodId) {
+    const resy = await validateResyToken(authToken);
+    if ("error" in resy) {
       return NextResponse.json(
-        { error: "Resy rejected your saved login, or the account has no payment method. Reconnect Resy in Settings." },
-        { status: 401 },
+        { error: resy.invalid ? "Your saved Resy login has expired. Reconnect Resy in Settings." : `${resy.error}. Nothing was booked.` },
+        { status: resy.invalid ? 401 : 502 },
       );
     }
+    if (resy.paymentMethodId == null) {
+      return NextResponse.json({ error: "Your Resy account has no payment method — add one on resy.com first." }, { status: 400 });
+    }
+    if (!resy.accountId) {
+      return NextResponse.json({ error: "Resy did not say which account this login belongs to. Nothing was booked — book on resy.com." }, { status: 502 });
+    }
+    const lock = bookingLock(accountKeyFor(resy.accountId));
 
     if (!skipConflictCheck && time) {
       const lookup = await lookupExistingReservations(authToken, { fresh: true });
+      if (!lookup.known) {
+        return NextResponse.json(
+          { conflict: true, error: "Your existing Resy reservations could not be checked just now, so this might double-book you." },
+          { status: 409 },
+        );
+      }
       const conflicting = findMealConflict(lookup.reservations, date, time);
       if (conflicting) {
         return NextResponse.json(
@@ -92,7 +107,22 @@ export async function POST(request: Request) {
       );
     }
 
-    const result = await bookReservation(authToken, details.bookToken, paymentMethodId);
+    const claim = await lock.acquire(date, { override: skipConflictCheck === true });
+    if (!claim.ok) {
+      return claim.state === "held"
+        ? NextResponse.json({ error: "Another booking for this date is in progress on your Resy account. Wait a moment and check Resy." }, { status: 409 })
+        : NextResponse.json(
+            {
+              conflict: true,
+              error: claim.state === "booked"
+                ? `A table for ${date} was booked on your Resy account a moment ago.`
+                : `An earlier booking request for ${date} never got a clear answer and may have gone through. Check Resy first.`,
+            },
+            { status: 409 },
+          );
+    }
+    const result = await bookReservation(authToken, details.bookToken, resy.paymentMethodId);
+    await lock.settle(date, result.success ? "booked" : result.uncertain ? "uncertain" : "rejected");
     invalidateReservationCache(authToken);
 
     if (!result.success) {

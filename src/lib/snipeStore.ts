@@ -164,15 +164,6 @@ export async function claimSnipeRun(id: string): Promise<boolean> {
   return result === "OK" || result === true;
 }
 
-/**
- * Short lock shared by every snipe run: one account, one dining date, one
- * booking attempt at a time (two snipes for the same evening at the same drop).
- */
-export async function claimBookingDate(accountKey: string, date: string): Promise<boolean> {
-  const result = await requireRedis().set(`wolfepack:book-lock:${accountKey}:${date}`, "1", { nx: true, ex: 180 });
-  return result === "OK" || result === true;
-}
-
 /** Remove finished snipes older than a week and mark long-stuck "running" ones failed. */
 export async function cleanupSnipes(now: number = Date.now()): Promise<number> {
   const r = getRedis();

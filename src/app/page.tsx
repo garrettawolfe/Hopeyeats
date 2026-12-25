@@ -473,13 +473,13 @@ function HomeInner() {
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
-        success?: boolean; error?: string; conflict?: boolean; existingVenue?: string; existingDate?: string;
+        success?: boolean; error?: string; conflict?: boolean;
       };
 
       if (res.status === 409 && data.conflict) {
         setBookingInProgress(null);
         const confirmed = window.confirm(
-          `You already have a reservation at ${data.existingVenue || "another restaurant"} on ${data.existingDate}.\n\nBook ${slot.venueName} as well?`,
+          `${data.error ?? "You may already have a reservation then."}\n\nBook ${slot.venueName} on ${slot.date} at ${slot.time} anyway?`,
         );
         if (confirmed) await handleBook(slot, true);
         return;

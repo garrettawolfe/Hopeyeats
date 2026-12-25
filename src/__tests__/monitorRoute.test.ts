@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { _resetBookingLocks } from "@/lib/bookingLock";
 import { getAuthConfig, issueSessionToken, SESSION_COOKIE } from "@/lib/auth";
 import type { AvailabilitySlot, CalendarResult, VenueCheck } from "@/lib/resyApi";
 import { addDays, nyDateString, weekdayName } from "@/lib/nyTime";
@@ -85,7 +86,8 @@ beforeEach(() => {
   cookie = `${SESSION_COOKIE}=${issueSessionToken("Hope", cfg)}`;
   fetchVenueCalendar.mockReset().mockResolvedValue(calendarWith([FRIDAY]));
   checkVenueAvailability.mockReset().mockResolvedValue(venueOk([slot(FRIDAY, "19:30")]));
-  validateResyToken.mockReset().mockResolvedValue({ authToken: "tok", paymentMethodId: 42, firstName: "", lastName: "", email: "" });
+  _resetBookingLocks();
+  validateResyToken.mockReset().mockResolvedValue({ authToken: "tok", paymentMethodId: 42, firstName: "", lastName: "", email: "", accountId: "id:1" });
   lookupExistingReservations.mockReset().mockResolvedValue({ reservations: [], known: true });
   getSlotDetails.mockReset().mockResolvedValue({ bookToken: "bt" });
   bookReservation.mockReset().mockResolvedValue({ success: true, reservationId: "R1" });
@@ -222,7 +224,7 @@ describe("POST /api/resy-monitor — auto-book", () => {
     validateResyToken.mockResolvedValueOnce({ error: "expired", invalid: true });
     const a = await poll(auto);
     expect(a.events.some((e) => e.type === "autobook_unavailable")).toBe(true);
-    validateResyToken.mockResolvedValueOnce({ authToken: "tok", paymentMethodId: null, firstName: "", lastName: "", email: "" });
+    validateResyToken.mockResolvedValueOnce({ authToken: "tok", paymentMethodId: null, firstName: "", lastName: "", email: "", accountId: "id:1" });
     await poll(auto);
     expect(bookReservation).not.toHaveBeenCalled();
   });

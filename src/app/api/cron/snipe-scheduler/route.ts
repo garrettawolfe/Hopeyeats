@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getPublicAppUrl } from "@/lib/appUrl";
-import { createHash } from "node:crypto";
+import { accountKeyFor, bookingLock } from "@/lib/bookingLock";
 import { openSecret } from "@/lib/auth";
 import { sendNtfyMessage } from "@/lib/notifications";
 import { verifyQStashSignature } from "@/lib/qstash";
@@ -13,7 +13,7 @@ import {
   validateResyToken,
 } from "@/lib/resyBooking";
 import { runSnipe, type SnipeOutcome } from "@/lib/snipeRunner";
-import { claimBookingDate, claimSnipeRun, getSnipe, updateSnipe, type StoredSnipe } from "@/lib/snipeStore";
+import { claimSnipeRun, getSnipe, updateSnipe, type StoredSnipe } from "@/lib/snipeStore";
 import { snipeTargetsFor } from "@/lib/snipeValidation";
 
 export const maxDuration = 300;
@@ -122,12 +122,14 @@ export async function POST(request: Request) {
     // Confirm the login and card. A transient refusal is retried until shortly
     // before the drop; only Resy's explicit "invalid" ends the run early.
     let paymentMethodId: number | null = null;
+    let accountId: string | null = null;
     let authProblem = "Resy could not be reached to confirm the saved login";
     for (let attempt = 0; attempt < 6; attempt++) {
       const resy = await validateResyToken(authToken);
       if (!("error" in resy)) {
         if (resy.paymentMethodId == null) return await fail("Not run — the Resy account has no payment method on file.");
         paymentMethodId = resy.paymentMethodId;
+        accountId = resy.accountId;
         break;
       }
       if (resy.invalid) return await fail("Not run — Resy says the saved login has expired. Reconnect Resy and schedule again.");
@@ -138,7 +140,8 @@ export async function POST(request: Request) {
     if (paymentMethodId === null) {
       return await fail(`Not run — could not confirm the Resy login before the drop (${authProblem}).`);
     }
-    const accountKey = createHash("sha256").update(authToken).digest("hex").slice(0, 32);
+    if (!accountId) return await fail("Not run — Resy did not say which account this login belongs to, so a double booking could not be ruled out.");
+    const lock = bookingLock(accountKeyFor(accountId));
 
     await warmUpImperva().catch(() => {});
     resetConsecutiveErrors();
@@ -162,7 +165,8 @@ export async function POST(request: Request) {
         details: getSlotDetails,
         book: bookReservation,
         reservations: (token, fresh) => lookupExistingReservations(token, { fresh }),
-        claimDate: (date) => claimBookingDate(accountKey, date).catch(() => false),
+        claimDate: async (date) => (await lock.acquire(date)).ok,
+        settleDate: lock.settle,
         now: () => Date.now(),
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         shouldAbort: async () => (await getSnipe(snipeId as string).catch(() => snipe)) === null,

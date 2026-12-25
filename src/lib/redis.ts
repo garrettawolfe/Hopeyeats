@@ -17,6 +17,7 @@ export interface KV {
   hset(key: string, kv: Record<string, unknown>): Promise<number>;
   hsetnx(key: string, field: string, value: unknown): Promise<number>;
   hdel(key: string, ...fields: string[]): Promise<number>;
+  eval(script: string, keys: string[], args: string[]): Promise<unknown>;
   hgetall<T extends Record<string, unknown>>(key: string): Promise<T | null>;
 }
 
