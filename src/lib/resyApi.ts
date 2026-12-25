@@ -561,7 +561,8 @@ export interface AvailabilitySlot {
   // Multi-platform fields
   platform?: "resy" | "opentable" | "sevenrooms" | "doordash";
   restaurantId?: string;
-  openTableRid?: number;
+  openTableRid?: number | null;
+  openTableSlug?: string | null;
   sevenRoomsVenueId?: string;
 }
 

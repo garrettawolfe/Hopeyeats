@@ -1,4 +1,5 @@
 import { restaurants } from "@/data/restaurants";
+import { loadOTCookies } from "@/lib/scheduledSnipes";
 
 export const maxDuration = 60;
 
@@ -13,11 +14,13 @@ function delay(ms: number) {
 }
 
 /** Discover numeric OpenTable RID from a slug by parsing the restaurant page. */
-async function discoverRid(slug: string): Promise<number | null> {
+async function discoverRid(slug: string, cookieHeader?: string): Promise<number | null> {
   if (ridCache.has(slug)) return ridCache.get(slug)!;
   try {
+    const headers: Record<string, string> = { "User-Agent": UA, Accept: "text/html" };
+    if (cookieHeader) headers["Cookie"] = cookieHeader;
     const res = await fetch(`https://www.opentable.com/${slug}`, {
-      headers: { "User-Agent": UA, Accept: "text/html" },
+      headers,
       redirect: "follow",
     });
     if (!res.ok) return null;
@@ -47,6 +50,7 @@ async function fetchOTAvailability(
   rid: number,
   date: string,
   partySize: number,
+  cookieHeader?: string,
 ): Promise<string[]> {
   const url =
     `https://www.opentable.com/restref/api/availability` +
@@ -54,13 +58,15 @@ async function fetchOTAvailability(
     `&startTime=${date}T12:00:00&endTime=${date}T22:00:00` +
     `&attribution=${rid}&lang=en-US`;
   try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": UA,
-        Accept: "application/json",
-        Referer: "https://www.opentable.com/",
-      },
-    });
+    const headers: Record<string, string> = {
+      "User-Agent": UA,
+      Accept: "application/json",
+      Referer: "https://www.opentable.com/",
+      "X-Requested-With": "XMLHttpRequest",
+    };
+    if (cookieHeader) headers["Cookie"] = cookieHeader;
+
+    const res = await fetch(url, { headers });
     if (!res.ok) return [];
     const data = await res.json();
     // Response: { availability: [{ datetime: "2026-01-15T19:00:00", ...}, ...] }
@@ -93,6 +99,10 @@ export async function POST(request: Request) {
     daysAhead?: number;
   };
 
+  // Load OT browser cookies (synced from user's opentable.com session)
+  const otCookieData = await loadOTCookies();
+  const cookieHeader = otCookieData?.raw || undefined;
+
   const otRestaurants = restaurants.filter(
     (r) =>
       r.reservationMethod === "opentable" &&
@@ -113,7 +123,8 @@ export async function POST(request: Request) {
         send({ type: "progress", restaurant: r.name, index: i, total: otRestaurants.length });
 
         const slug = r.openTableSlug!;
-        const rid = await discoverRid(slug);
+        // Use hardcoded RID if available, otherwise try to discover it
+        const rid = r.openTableRid ?? await discoverRid(slug);
 
         if (!rid) {
           send({ type: "result", restaurantId: r.id, restaurantName: r.name, platform: "opentable", slots: [] });
@@ -129,7 +140,7 @@ export async function POST(request: Request) {
           const dt = new Date(today);
           dt.setDate(today.getDate() + d);
           const dateStr = dt.toISOString().slice(0, 10);
-          const times = await fetchOTAvailability(rid, dateStr, partySize);
+          const times = await fetchOTAvailability(rid, dateStr, partySize, cookieHeader);
           for (const t of times) {
             slots.push({ date: dateStr, time: t, partySize });
           }
@@ -137,7 +148,7 @@ export async function POST(request: Request) {
         }
 
         totalFound += slots.length;
-        send({ type: "result", restaurantId: r.id, restaurantName: r.name, platform: "opentable", slots });
+        send({ type: "result", restaurantId: r.id, restaurantName: r.name, platform: "opentable", openTableRid: rid, openTableSlug: slug, slots });
         await delay(500);
       }
 

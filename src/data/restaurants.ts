@@ -1579,7 +1579,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Don+Angie+NYC",
     openTableSlug: "don-angie-new-york",
-    openTableRid: null,
+    openTableRid: 994474,
     sevenRoomsVenueId: null,
   },
   {
@@ -1649,7 +1649,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Una+Pizza+Napoletana+NYC",
     openTableSlug: "una-pizza-napoletana-new-york",
-    openTableRid: null,
+    openTableRid: 1283803,
     sevenRoomsVenueId: null,
   },
   {
@@ -1684,7 +1684,7 @@ export const restaurants: Restaurant[] = [
     menuUrl: null,
     mapsUrl: "https://www.google.com/maps/search/?api=1&query=Bond+St+Restaurant+NYC",
     openTableSlug: "bond-st-new-york",
-    openTableRid: null,
+    openTableRid: 1791,
     sevenRoomsVenueId: null,
   },
   {

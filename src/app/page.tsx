@@ -621,10 +621,11 @@ function HomeInner() {
       if (slot.platform === "opentable") {
         const { buildOpenTableBookingUrl } = await import("@/lib/openTableBooking");
         const url = buildOpenTableBookingUrl(
-          slot.openTableRid ?? 0,
+          slot.openTableSlug ?? slot.restaurantId ?? "",
           slot.date,
           slot.time,
           settings?.partySize ?? 4,
+          slot.openTableRid,
         );
         window.open(url, "_blank");
         setBookingInProgress(null);
