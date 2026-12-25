@@ -20,6 +20,8 @@ interface Props {
   resy: UseResyAuth;
   profile: string;
   alerts: BackgroundAlerts;
+  /** restaurants whose lightning bolt is on */
+  autoBookIds: string[];
 }
 
 interface CookieStatus {
@@ -67,7 +69,7 @@ function randomTopic(): string {
   return `eats-${Array.from(bytes, (b) => (b % 36).toString(36)).join("")}`;
 }
 
-export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile, alerts }: Props) {
+export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile, alerts, autoBookIds }: Props) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
   const lastFocused = useRef<HTMLElement | null>(null);
@@ -94,6 +96,19 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
   const [notifPermission, setNotifPermission] = useState<string>("unsupported");
 
   const refreshAlerts = alerts.refresh;
+  const toggleServerBooking = (next: boolean) => {
+    if (alerts.busy) return;
+    if (!next) return void alerts.turnBookingOff();
+    if (!resy.isConnected || !resy.authToken) return;
+    if (settings.preferredDays.length === 0) return window.alert("Pick your preferred days and hours first. The server only books inside them.");
+    const days = settings.preferredDays.map((d) => `${d.slice(0, 3)} ${settings.dayTimeWindows[d]?.start ?? ""}-${settings.dayTimeWindows[d]?.end ?? ""}`).join(", ");
+    const ok = window.confirm(
+      "Let the server book for you?\n\n" +
+        `For each restaurant with auto-book on, it books the first table for ${settings.partySize} on ${days} on your Resy account, without asking, even when this page is closed. ` +
+        "Cancellation fees may apply. Resy's terms do not allow automated booking, so this carries some risk to your Resy account.",
+    );
+    if (ok) void alerts.turnBookingOn(resy.authToken, autoBookIds);
+  };
   const loadStatuses = () => {
     apiFetch("/api/resy-cookies").then((r) => r.json()).then(setResyCookies).catch(() => {});
     apiFetch("/api/ot-cookies").then((r) => r.json()).then(setOtCookies).catch(() => {});
@@ -444,7 +459,7 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
                 It books the first table for your party size on a preferred day inside that day&apos;s time window — including one that is already open — then turns itself off for that restaurant.
                 It will not book if you already hold a reservation there, or another one in the same meal period that day.
               </p>
-              <p><strong>It only runs while the Live page is open in a browser.</strong> For booking at a known drop time with the browser closed, use the Snipe tab.</p>
+              <p>{alerts.bookingOn ? "The server is doing this for you, even with this page closed." : <><strong>It only runs while the Live page is open in a browser.</strong> To keep it going with the page closed, switch on &quot;Book for me with this page closed&quot; under Notifications.</>} To book at a known drop time, use the Snipe tab.</p>
             </div>
           </section>
 
@@ -519,6 +534,9 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
                       alerts={alerts}
                       topicReady={settings.ntfyTopic.length > 0}
                       toggle={<Toggle label="Alerts with this page closed" checked={alerts.status?.enabled === true} onChange={(next) => { if (!alerts.busy) void (next ? alerts.turnOn() : alerts.turnOff()); }} />}
+                      resyConnected={resy.isConnected}
+                      autoBookCount={autoBookIds.length}
+                      bookingToggle={<Toggle label="Book for me with this page closed" checked={alerts.bookingOn} onChange={toggleServerBooking} />}
                     />
                   </div>
                 )}

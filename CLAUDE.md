@@ -24,7 +24,7 @@ There is no lint script. `npm run typecheck`, `npm test` and `npm run build` mus
 | **SevenRooms** | Yes — public widget endpoint `api-yoa/availability/widget/range` (exactly 1 or 3 days per request; anything else is refused). DoorDash-listed restaurants are SevenRooms venues, so they are covered here; DoorDash itself may show a different allocation. | No. Deep link to SevenRooms / DoorDash. |
 | **OpenTable** | Best effort. OpenTable normally blocks server requests; cards then say "blocked" and link out. The optional cookie sync is experimental and unproven. | No. Deep link. |
 
-The Live page's monitoring and auto-book run **only while it is open in a browser**. Background phone alerts (ntfy), scheduled snipes and the Worker run without one. Background alerts never book.
+The Live page's monitoring and auto-book run **only while it is open in a browser**. Background phone alerts (ntfy), scheduled snipes and the Worker run without one. Background alerts only book when the user has switched on server-side booking, which stores their Resy login encrypted; then restaurants marked for auto-book are checked every round and the first table inside the user's days and hours is booked, once per restaurant.
 
 Do not add CAPTCHA solving, proxy rotation or other ways around bot protection. When a platform blocks the server, say so and link out.
 
@@ -67,7 +67,10 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `resyMonitor.ts` | Per-client snapshot diffing. `updateSnapshot` must not be called for a failed check. |
 | `slotSelection.ts` / `slotFilters.ts` | What counts as an acceptable slot (shared by browser and server). Unattended booking requires explicit days and a bounded window. |
 | `resyPace.ts` | One monitoring poll at a time server-wide; stops all monitoring requests for 10–60 min when Resy refuses. Do not raise the polling rate: ~270 requests in 35 s got the Railway address refused, which also threatens booking. |
-| `backgroundWatch.ts` | Phone alerts with no browser open: a loop started by `src/instrumentation.ts` when the server starts. Every 90 s it checks the 5 Resy and 2 SevenRooms restaurants that have waited longest, under the same pacing and pause rules as the page. Rests 2-7 AM New York. OpenTable is not covered. |
+| `bookingList.ts` | Who the server may book for and where: one Redis hash per person, changed one field at a time so "off" can never be undone by another save. While it is on, `resy-monitor` refuses to auto-book for that person's open pages. |
+| `outbox.ts` | Phone messages that must arrive (booked, unclear) are kept in Redis until ntfy takes them |
+| `autoBook.ts` | The rules for booking one table unattended, shared by the page's auto-book and the background watcher |
+| `backgroundWatch.ts` | Phone alerts, and optional booking, with no browser open: a loop started by `src/instrumentation.ts` when the server starts. Every 90 s it checks the 5 Resy and 2 SevenRooms restaurants that have waited longest, under the same pacing and pause rules as the page. Rests 2-7 AM New York. OpenTable is not covered. |
 | `watchDiff.ts` | What counts as a new table (pure). A failed check, a first look, or a date not opened before is never news. |
 | `watchSettings.ts`, `pushDedupe.ts` | A device saves only what changed on it (PATCH), so devices do not overwrite each other; the page and the watcher never push the same table twice |
 | `watchStore.ts` | Per-user alert settings and memory in Redis; one server process per round |

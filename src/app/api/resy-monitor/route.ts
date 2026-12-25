@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { restaurants } from "@/data/restaurants";
 import { requireSession } from "@/lib/auth";
+import { tryAutoBook } from "@/lib/autoBook";
+import { getBookingList } from "@/lib/bookingList";
 import { accountKeyFor, bookingLock, type BookingLock } from "@/lib/bookingLock";
-import { nyDateString } from "@/lib/nyTime";
 import {
   getPollDiagnostics,
   getRateLimitStats,
@@ -16,11 +17,6 @@ import {
   type CheckFailure,
 } from "@/lib/resyApi";
 import {
-  bookReservation,
-  getSlotDetails,
-  hasTimeConflict,
-  invalidateReservationCache,
-  lookupExistingReservations,
   validateResyToken,
 } from "@/lib/resyBooking";
 import {
@@ -170,7 +166,11 @@ export async function POST(request: Request) {
     let autoBookProblem: string | null = null;
     if (wantsAutoBook) {
       const accountKey = createHash("sha256").update(authToken!).digest("hex");
-      if (monitoringPausedUntil() !== null) {
+      // Only one of the two may book: with server booking on, an open page never does.
+      const serverBooks = await getBookingList(session.userKey).then((l) => l !== null, () => null);
+      if (serverBooks !== false) {
+        autoBookProblem = serverBooks ? "the server is booking for you, so this page does not" : "could not check whether the server is booking for you";
+      } else if (monitoringPausedUntil() !== null) {
         autoBookProblem = "Resy is refusing this server, so checks are paused";
       } else if (autoBookInFlight.has(accountKey)) {
         autoBookProblem = "another tab or device is already auto-booking for this Resy account";
@@ -353,84 +353,41 @@ export async function POST(request: Request) {
             const candidates = serialized.currentSlots.filter((slot) => slotEligibleForAutoBook(slot, body.autoBookFilters));
             if (candidates.length === 0) continue;
 
-            // Unattended booking needs to KNOW what the account already holds.
             if (autoBookHalted) continue;
-            // Always Resy's current answer, never a cached one: the user may have booked elsewhere.
-            const lookup = await lookupExistingReservations(autoBook.authToken, { fresh: true });
-            if (!lookup.known) {
-              await write({
-                type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
-                date: candidates[0].date, time: candidates[0].time, success: false,
-                error: "Skipped — could not read your existing Resy reservations, so auto-book will not risk a double booking.",
-              });
-              continue;
-            }
-            const today = nyDateString();
-            const already = lookup.reservations.find((r) => r.venueId === serialized.restaurant.resyVenueId && r.date >= today);
-            if (already) {
+            const { restaurant } = serialized;
+            const outcome = await tryAutoBook({
+              authToken: autoBook.authToken,
+              paymentMethodId: autoBook.paymentMethodId,
+              lock: autoBook.lock,
+              venueId: restaurant.resyVenueId,
+              candidates,
+              newIds: new Set(serialized.newSlots.map((s) => s.id)),
+              partySize,
+              shouldStop: () => clientGone,
+            });
+            const failure = (slot: { date: string; time: string }, error: string) =>
+              write({ type: "booking", restaurant: restaurant.name, restaurantId: restaurant.id, date: slot.date, time: slot.time, success: false, error });
+
+            if (outcome.kind === "reservations_unknown") {
+              await failure(outcome.slot, "Skipped — could not read your existing Resy reservations, so auto-book will not risk a double booking.");
+            } else if (outcome.kind === "already_holding") {
               // Already holding a table here: auto-book for this restaurant is done.
+              await write({ type: "autobook_done", restaurantId: restaurant.id, restaurant: restaurant.name, date: outcome.date, time: outcome.time });
+            } else if (outcome.kind === "booked") {
+              console.log(`[AutoBook] BOOKED ${restaurant.name} ${outcome.slot.date} ${outcome.slot.time}`);
               await write({
-                type: "autobook_done", restaurantId: serialized.restaurant.id, restaurant: serialized.restaurant.name,
-                date: already.date, time: already.time,
+                type: "booking", restaurant: restaurant.name, restaurantId: restaurant.id,
+                date: outcome.slot.date, time: outcome.slot.time, success: true, reservationId: outcome.reservationId,
               });
-              continue;
-            }
-
-            const nonConflicting = candidates.filter((slot) => !hasTimeConflict(lookup.reservations, slot.date, slot.time));
-            if (nonConflicting.length === 0) continue;
-
-            // New openings first, then earliest.
-            const newIds = new Set(serialized.newSlots.map((s) => s.id));
-            nonConflicting.sort((a, b) =>
-              Number(newIds.has(b.id)) - Number(newIds.has(a.id)) || a.date.localeCompare(b.date) || a.time.localeCompare(b.time),
-            );
-
-            let booked = false;
-            let lastError = "no slot could be held";
-            let attemptedSlot = nonConflicting[0];
-            for (const slot of nonConflicting.slice(0, 3)) {
-              attemptedSlot = slot;
-              const details = await getSlotDetails(autoBook.authToken, slot.configToken, slot.date, partySize);
-              if ("error" in details) {
-                lastError = details.error;
-                continue;
-              }
-              if (clientGone) break;
-              const claim = await autoBook.lock.acquire(slot.date);
-              if (!claim.ok) {
-                lastError = claim.state === "uncertain"
-                  ? `an earlier booking request for ${slot.date} never got a clear answer — check Resy; auto-book will not book that date again today`
-                  : `another booking for ${slot.date} on this Resy account is in progress or was just made`;
-                continue;
-              }
-              const result = await bookReservation(autoBook.authToken, details.bookToken, autoBook.paymentMethodId);
-              await autoBook.lock.settle(slot.date, result.success ? "booked" : result.uncertain ? "uncertain" : "rejected");
-              invalidateReservationCache(autoBook.authToken);
-              if (result.success) {
-                booked = true;
-                console.log(`[AutoBook] BOOKED ${serialized.restaurant.name} ${slot.date} ${slot.time}`);
-                await write({
-                  type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
-                  date: slot.date, time: slot.time, success: true, reservationId: result.reservationId,
-                });
-                break;
-              }
-              lastError = result.error ?? "booking failed";
-              if (result.uncertain) {
-                lastError = `No clear answer from Resy (${lastError}). The table MAY be booked — check Resy. Auto-book paused for this restaurant.`;
-                // Never try another slot while the outcome of this one is unknown.
-                await write({ type: "autobook_done", restaurantId: serialized.restaurant.id, restaurant: serialized.restaurant.name, date: slot.date, time: slot.time, uncertain: true });
-                // ...and nothing else is auto-booked in this poll either.
-                autoBookHalted = true;
-                break;
-              }
-            }
-            if (!booked) {
-              console.log(`[AutoBook] failed ${serialized.restaurant.name}: ${lastError}`);
-              await write({
-                type: "booking", restaurant: serialized.restaurant.name, restaurantId: serialized.restaurant.id,
-                date: attemptedSlot.date, time: attemptedSlot.time, success: false, error: lastError,
-              });
+            } else if (outcome.kind === "uncertain") {
+              await write({ type: "autobook_done", restaurantId: restaurant.id, restaurant: restaurant.name, date: outcome.slot.date, time: outcome.slot.time, uncertain: true });
+              // Nothing else is auto-booked in this poll either.
+              autoBookHalted = true;
+              console.log(`[AutoBook] unclear ${restaurant.name}: ${outcome.error}`);
+              await failure(outcome.slot, `No clear answer from Resy (${outcome.error}). The table MAY be booked — check Resy. Auto-book paused for this restaurant.`);
+            } else if (outcome.kind === "failed") {
+              console.log(`[AutoBook] failed ${restaurant.name}: ${outcome.error}`);
+              await failure(outcome.slot, outcome.error);
             }
           }
         }

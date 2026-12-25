@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeKV } from "./helpers/fakeKv";
-import { getAuthConfig, issueSessionToken, SESSION_COOKIE } from "@/lib/auth";
+import { getAuthConfig, issueSessionToken, sealSecret, SESSION_COOKIE } from "@/lib/auth";
 import { _resetPushDedupe, claimPush } from "@/lib/pushDedupe";
-import { diffWatchSettings } from "@/lib/watchSettings";
-import { runWatchRound } from "@/lib/backgroundWatch";
+import { diffWatchSettings, mergeWatchChanges } from "@/lib/watchSettings";
+import { _resetWatchState, runWatchRound } from "@/lib/backgroundWatch";
+import { _resetResyCaches } from "@/lib/resyBooking";
+import { addBookings, getBookingList, removeBookings, startBooking, stopBooking } from "@/lib/bookingList";
+import { accountKeyFor, bookingLock } from "@/lib/bookingLock";
 import { addDays, nyDateString, weekdayName } from "@/lib/nyTime";
 import { setRedisForTests } from "@/lib/redis";
 import { _resetResyPace, monitoringPausedUntil } from "@/lib/resyPace";
@@ -82,6 +85,12 @@ let ntfyDown: boolean;
 let pushes: Array<{ url: string; title: string; body: string; click: string }>;
 let resyCalls: number[];
 let booked: number;
+let bookCalls: string[];
+let held: Array<Record<string, unknown>>;
+let userStatus: number;
+let reservationsDown: boolean;
+let noCard: boolean;
+let bookReply: () => Response | null;
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"], now: new Date(`${nyDateString()}T17:00:00Z`) });
@@ -89,6 +98,9 @@ beforeEach(() => {
   setRedisForTests((kv = new FakeKV()));
   _resetResyPace();
   _resetPushDedupe();
+  _resetWatchState();
+  _resetResyCaches();
+  bookCalls = []; held = []; userStatus = 200; reservationsDown = false; noCard = false; bookReply = () => null;
   tables = {}; srTimes = []; srBadStart = ""; resyDown = false; ntfyDown = false; pushes = []; resyCalls = []; booked = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: unknown, init?: { body?: string; headers?: Record<string, string> }) => {
     const u = new URL(String(input));
@@ -98,6 +110,18 @@ beforeEach(() => {
       return json({});
     }
     if (u.pathname.includes("/book") || u.pathname.includes("/details")) booked++;
+    if (u.pathname === "/2/user") return userStatus === 200 ? json({ id: 7, ...(noCard ? {} : { payment_method_id: 42 }), em_address: "g@example.com" }) : new Response("", { status: userStatus });
+    if (u.pathname === "/3/user/reservations") return reservationsDown ? new Response("", { status: 503 }) : json({ reservations: held });
+    if (u.pathname === "/3/details") return json({ book_token: { value: `bt|${JSON.parse(init!.body!).config_id}` } });
+    if (u.pathname === "/3/book") {
+      const token = new URLSearchParams(init!.body!).get("book_token")!;
+      bookCalls.push(token);
+      const refusal = bookReply();
+      if (refusal) return refusal;
+      const [, , venue, day, time] = token.split("|");
+      held.push({ venue: { id: { resy: Number(venue) }, name: "X" }, day, time_slot: `${time}:00` });
+      return json({ reservation_id: bookCalls.length, resy_token: "r" });
+    }
     if (u.pathname === "/4/venue/calendar") {
       const id = Number(u.searchParams.get("venue_id"));
       resyCalls.push(id);
@@ -106,7 +130,7 @@ beforeEach(() => {
     }
     if (u.pathname === "/4/find") {
       const b = JSON.parse(init!.body!);
-      return json({ results: { venues: [{ slots: (b.day === FRIDAY ? tables[b.venue_id] ?? [] : []).map((t) => ({ date: { start: `${b.day} ${t}:00` }, config: { token: "x", type: "D" } })) }] } });
+      return json({ results: { venues: [{ slots: (b.day === FRIDAY ? tables[b.venue_id] ?? [] : []).map((t) => ({ date: { start: `${b.day} ${t}:00` }, config: { token: `c|${b.venue_id}|${b.day}|${t}`, type: "D" } })) }] } });
     }
     if (u.host === "www.sevenrooms.com") {
       const [m, d, y] = u.searchParams.get("start_date")!.split("-");
@@ -301,6 +325,210 @@ describe("background rounds", () => {
   });
 });
 
+describe("booking with the page closed", () => {
+  const MISI = 3015;
+  const bookFor = (ids: string[], owner = "garrett") => startBooking(owner, sealSecret("resy-tok-secret"), ids);
+  const listed = async () => (await getBookingList("garrett"))?.restaurantIds;
+
+  it("books the first table inside the chosen hours, once, says so, and then leaves that restaurant alone", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["22:45", "19:30", "18:15"];
+    await round();
+    expect(bookCalls).toEqual([`bt|c|${LILIA}|${FRIDAY}|18:15`]);
+    expect(pushes.map((p) => p.title)).toEqual(["Booked: Lilia"]);
+    expect(pushes[0].body).toMatch(/6:15 PM for 2/);
+    expect(await listed()).toEqual([]);
+    await round();
+    await round();
+    expect(bookCalls).toHaveLength(1);
+    expect(JSON.stringify([...kv.hashes.values()].map((h) => [...h.values()]))).not.toContain("resy-tok-secret");
+  });
+
+  it("books nothing outside the hours, for other restaurants, or when booking is not switched on", async () => {
+    await watch({ restaurantIds: ["lilia", "misi"] });
+    tables[LILIA] = ["19:00"];
+    tables[MISI] = ["19:00"];
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["22:45"];
+    await round();
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    expect(await listed()).toEqual(["lilia"]);
+  });
+
+  it("books nothing when your reservations cannot be read or you already have dinner that night", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    reservationsDown = true;
+    await round();
+    reservationsDown = false;
+    held = [{ venue: { id: { resy: 999 }, name: "Elsewhere" }, day: FRIDAY, time_slot: "20:00:00" }];
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    expect(await listed()).toEqual(["lilia"]);
+  });
+
+  it("stops for a restaurant you already hold a table at", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    held = [{ venue: { id: { resy: LILIA }, name: "Lilia" }, day: addDays(FRIDAY, 7), time_slot: "19:00:00" }];
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    expect(await listed()).toEqual([]);
+    expect(pushes[0].title).toBe("Auto-book done: Lilia");
+  });
+
+  it("after an unclear answer books nothing else that round and asks you to check Resy", async () => {
+    await watch({ restaurantIds: ["lilia", "misi"] });
+    await bookFor(["lilia", "misi"]);
+    tables[LILIA] = ["19:00"];
+    tables[MISI] = ["19:00"];
+    bookReply = () => new Response("", { status: 502 });
+    await round();
+    expect(bookCalls).toHaveLength(1);
+    expect(pushes.filter((p) => p.title.startsWith("Check Resy now"))).toHaveLength(1);
+    expect((await listed())!).toHaveLength(1);
+    // The other restaurant must not take the same evening afterwards either.
+    bookReply = () => null;
+    await round();
+    expect(bookCalls).toHaveLength(1);
+  });
+
+  it("switches booking off and says so when Resy no longer accepts the login", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    userStatus = 419;
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    expect(await getBookingList("garrett")).toBeNull();
+    expect(pushes[0].title).toMatch(/reconnect Resy/);
+    await round();
+    expect(pushes).toHaveLength(1);
+  });
+
+  it("keeps booking on through a passing Resy error, and gives up on a restaurant after three refusals", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    userStatus = 500;
+    await round();
+    expect(await listed()).toEqual(["lilia"]);
+    userStatus = 200;
+    bookReply = () => json({ message: "taken" }, 412);
+    await round();
+    await round();
+    expect(await listed()).toEqual(["lilia"]);
+    await round();
+    expect(bookCalls).toHaveLength(3);
+    expect(await listed()).toEqual([]);
+    expect(pushes.at(-1)!.title).toBe("Could not book Lilia");
+  });
+
+  it("does not send the booking if it is switched off while the table is being held", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (...a: Parameters<typeof fetch>) => {
+      const res = await realFetch(...a);
+      if (String(a[0]).includes("/3/details")) await stopBooking("garrett");
+      return res;
+    });
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    // ...and the evening is not left locked for later.
+    vi.stubGlobal("fetch", realFetch);
+    await bookFor(["lilia"]);
+    await round();
+    expect(bookCalls).toHaveLength(1);
+  });
+
+  it("does not send the booking if the party size changes meanwhile", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (...a: Parameters<typeof fetch>) => {
+      if (String(a[0]).includes("/3/details")) await watch({ partySize: 4 });
+      return realFetch(...a);
+    });
+    await round();
+    expect(bookCalls).toHaveLength(0);
+  });
+
+  it("keeps the 'Booked' message until ntfy takes it", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    ntfyDown = true;
+    await round();
+    expect(bookCalls).toHaveLength(1);
+    expect(pushes).toHaveLength(0);
+    ntfyDown = false;
+    await round();
+    await round();
+    expect(pushes.filter((p) => p.title === "Booked: Lilia")).toHaveLength(1);
+  });
+
+  it("only counts refusals in a row, and not our own date lock", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    bookReply = () => json({ message: "taken" }, 412);
+    for (let i = 0; i < 4; i++) {
+      tables[LILIA] = ["19:00"];
+      await round();
+      tables[LILIA] = [];
+      await round();
+    }
+    expect(bookCalls).toHaveLength(4);
+    expect(await listed()).toEqual(["lilia"]);
+    const other = bookingLock(accountKeyFor("id:7"));
+    expect((await other.acquire(FRIDAY)).ok).toBe(true);
+    tables[LILIA] = ["19:00"];
+    for (let i = 0; i < 4; i++) await round();
+    expect(bookCalls).toHaveLength(4);
+    expect(await listed()).toEqual(["lilia"]);
+  });
+
+  it("says so when the Resy account has no card", async () => {
+    await watch();
+    await bookFor(["lilia"]);
+    tables[LILIA] = ["19:00"];
+    noCard = true;
+    await round();
+    expect(bookCalls).toHaveLength(0);
+    expect(await getBookingList("garrett")).toBeNull();
+    expect(pushes[0].title).toMatch(/no card/);
+  });
+
+  it("changes to one restaurant never bring back another, or switch booking on", async () => {
+    await bookFor(["lilia", "misi"]);
+    await Promise.all([removeBookings("garrett", ["lilia"]), addBookings("garrett", ["carbone"])]);
+    expect(await listed()).toEqual(["carbone", "misi"]);
+    await stopBooking("garrett");
+    await addBookings("garrett", ["lilia"]);
+    expect(await getBookingList("garrett")).toBeNull();
+    await bookFor(["misi"]);
+    expect(await listed()).toEqual(["misi"]);
+  });
+
+  it("looks at auto-book restaurants every round while the others take turns", async () => {
+    await watch({ restaurantIds: ["lilia", "misi", "carbone", "torrisi", "claud", "pastis", "lartusi", "cote"] });
+    await bookFor(["lilia"]);
+    await round();
+    await round();
+    await round();
+    expect(resyCalls.filter((id) => id === LILIA)).toHaveLength(3);
+    expect(Math.max(...[MISI, 6194].map((v) => resyCalls.filter((id) => id === v).length))).toBeLessThan(3);
+  });
+});
+
 describe("/api/watch", () => {
   const call = async (method: "GET" | "PUT" | "PATCH" | "DELETE" | "POST", body?: unknown, user = "Garrett") => {
     const cfg = getAuthConfig();
@@ -342,6 +570,92 @@ describe("/api/watch", () => {
     expect(await listWatches()).toHaveLength(0);
   });
 
+  const booking = (restaurantIds: string[], authToken: string | undefined = "resy-tok-secret") => ({ booking: { authToken, restaurantIds } });
+  const stored = () => JSON.stringify([...kv.hashes.values()].map((h) => [...h.values()]));
+
+  it("switches booking on together with the settings it was confirmed with, and never returns the login", async () => {
+    await call("PUT", settings({ partySize: 4, restaurantIds: ["pearlbox"] }));
+    userStatus = 419;
+    expect((await call("PUT", { ...settings(), ...booking(["lilia"]) })).status).toBe(400);
+    userStatus = 200;
+    expect((await call("PUT", { ...settings(), booking: { restaurantIds: ["lilia"] } })).status).toBe(400);
+    expect((await call("PUT", { ...settings({ filters: { preferredDays: [] } }), ...booking(["lilia"]) })).body.error).toMatch(/days/);
+    // A refused switch-on changed nothing.
+    expect(await getWatch("garrett")).toMatchObject({ partySize: 4, restaurantIds: ["pearlbox"] });
+    expect(await getBookingList("garrett")).toBeNull();
+
+    const on = await call("PUT", { ...settings({ partySize: 2, restaurantIds: ["pearlbox"] }), ...booking(["lilia", "pearlbox", "nope"]) });
+    expect(on.body.booking).toEqual({ restaurantIds: ["lilia"] });
+    // Booked with what was confirmed, and really watched.
+    expect(await getWatch("garrett")).toMatchObject({ partySize: 2, restaurantIds: ["pearlbox", "lilia"] });
+    expect(JSON.stringify(on.body) + JSON.stringify((await call("GET")).body)).not.toContain("resy-tok");
+    expect(stored()).not.toContain("resy-tok-secret");
+    expect((await call("GET", undefined, "Someone")).body.booking).toBeUndefined();
+  });
+
+  it("adds and removes single restaurants, and switching off is final", async () => {
+    await call("PUT", { ...settings(), ...booking(["lilia"]) });
+    expect((await call("PATCH", { addBooking: ["misi"] })).body.booking).toEqual({ restaurantIds: ["lilia", "misi"] });
+    expect((await getWatch("garrett"))!.restaurantIds).toContain("misi");
+    expect((await call("PATCH", { removeBooking: ["lilia"] })).body.booking).toEqual({ restaurantIds: ["misi"] });
+    // Alert settings saved without a booking part leave it alone; no longer watching a place stops booking it.
+    await call("PUT", settings({ restaurantIds: ["lilia", "misi"] }));
+    expect((await call("PATCH", { removeRestaurants: ["misi"] })).body.booking).toEqual({ restaurantIds: [] });
+    expect((await call("PATCH", { stopBooking: true })).body.booking).toBeNull();
+    expect((await call("PATCH", { addBooking: ["lilia"] })).status).toBe(409);
+    expect((await call("PATCH", { partySize: 3 })).body.booking).toBeNull();
+    await call("PUT", { ...settings(), ...booking(["lilia"]) });
+    await call("DELETE");
+    expect(await getBookingList("garrett")).toBeNull();
+  });
+
+  it("overlapping changes all count, in the order they arrived", async () => {
+    await call("PUT", { ...settings({ partySize: 4, restaurantIds: ["lilia"] }), ...booking(["lilia"]) });
+    for (let i = 0; i < 5; i++) {
+      await call("PATCH", { partySize: 4 });
+      await Promise.all([call("PATCH", { partySize: 2 }), call("PATCH", { addBooking: ["misi"] }), call("PATCH", { filters: { blackoutDates: [{ date: FRIDAY }] } }), call("PATCH", { removeBooking: ["misi"] })]);
+      expect(await getWatch("garrett")).toMatchObject({ partySize: 2, filters: { blackoutDates: [{ date: FRIDAY }], preferredDays: ["friday"] } });
+      expect((await getBookingList("garrett"))!.restaurantIds).toEqual(["lilia"]);
+    }
+    // Disconnecting Resy while switching on is still checking the login leaves booking off.
+    await Promise.all([call("PUT", { ...settings(), ...booking(["lilia"]) }), call("PATCH", { stopBooking: true })]);
+    expect(await getBookingList("garrett")).toBeNull();
+  });
+
+  it("keeps watching a restaurant it books, even if a device that does not monitor it saves its settings", async () => {
+    await call("PUT", { ...settings(), ...booking(["lilia"]) });
+    await call("PUT", settings({ restaurantIds: ["misi"] }));
+    expect((await getWatch("garrett"))!.restaurantIds.sort()).toEqual(["lilia", "misi"]);
+  });
+
+  it("stopping is accepted when there is no storage at all", async () => {
+    setRedisForTests(null);
+    expect((await call("PATCH", { stopBooking: true })).status).toBe(200);
+    expect((await call("PATCH", { partySize: 3 })).status).toBe(503);
+  });
+
+  it("refuses a ninth restaurant instead of dropping one", async () => {
+    const eight = ["lilia", "misi", "carbone", "torrisi", "claud", "pastis", "lartusi", "cote"];
+    expect((await call("PUT", { ...settings(), ...booking([...eight, "bungalow"]) })).status).toBe(400);
+    expect((await call("PUT", { ...settings(), ...booking(eight) })).status).toBe(200);
+    expect((await call("PATCH", { addBooking: ["bungalow"] })).body.error).toMatch(/up to 8/);
+  });
+
+  it("an open page cannot book while the server does", async () => {
+    await call("PUT", { ...settings(), ...booking([]) });
+    tables[LILIA] = ["19:00"];
+    const cfg = getAuthConfig();
+    if (!cfg.ok) throw new Error("auth");
+    const { POST } = await import("../app/api/resy-monitor/route");
+    const res = await POST(new Request("https://app.example.com/api/resy-monitor", {
+      method: "POST",
+      headers: { host: "app.example.com", cookie: `${SESSION_COOKIE}=${issueSessionToken("Garrett", cfg)}`, "content-type": "application/json" },
+      body: JSON.stringify({ clientId: "page", authToken: "tok", restaurantIds: ["lilia"], autoBookIds: ["lilia"], partySize: 2, autoBookFilters: settings().filters }),
+    }));
+    expect(await res.text()).toMatch(/the server is booking for you/);
+    expect(bookCalls).toHaveLength(0);
+  });
+
   it("refuses missing or guessable topics and bad input", async () => {
     for (const bad of [{ topic: "" }, { topic: "eats" }, { topic: "has space here" }, { partySize: 99 }, { restaurantIds: "all" }]) {
       expect((await call("PUT", settings(bad))).status, JSON.stringify(bad)).toBe(400);
@@ -361,5 +675,11 @@ describe("what a device saves", () => {
   it("is only the difference, ignoring things that do not affect alerts", () => {
     expect(diffWatchSettings(base, { ...base, filters: { ...base.filters, dayTimeWindows: { ...base.filters.dayTimeWindows, monday: { start: "12:00", end: "13:00" } } } })).toBeNull();
     expect(diffWatchSettings(base, { ...base, partySize: 3, restaurantIds: ["b", "c"] })).toEqual({ partySize: 3, addRestaurants: ["c"], removeRestaurants: ["a"] });
+  });
+
+  it("a newer change takes over an unfinished one", () => {
+    expect(mergeWatchChanges({ partySize: 3, filters: { preferredDays: ["friday"] }, addRestaurants: ["a", "b"] }, { partySize: 4, filters: { blackoutDates: [] }, removeRestaurants: ["a"] }))
+      .toEqual({ partySize: 4, filters: { preferredDays: ["friday"], blackoutDates: [] }, addRestaurants: ["b"], removeRestaurants: ["a"] });
+    expect(mergeWatchChanges(null, { partySize: 2 })).toEqual({ partySize: 2 });
   });
 });

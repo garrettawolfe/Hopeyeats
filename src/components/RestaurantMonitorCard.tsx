@@ -154,16 +154,17 @@ export default function RestaurantMonitorCard({
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {isMonitored && !isExternal && (
+            {/* A bolt that is on is always shown and can always be switched off, on any device. */}
+            {(isMonitored || autoBookEnabled) && !isExternal && (
               <button
                 type="button"
                 onClick={() => onToggleAutoBook(restaurant.id)}
-                disabled={!isAuthenticated}
+                disabled={!isAuthenticated && !autoBookEnabled}
                 aria-pressed={autoBookEnabled}
                 aria-label={`Auto-book ${restaurant.name}`}
-                title={!isAuthenticated ? "Connect your Resy account to use auto-book" : autoBookEnabled ? "Auto-book is ON — click to turn off" : "Turn on auto-book"}
+                title={autoBookEnabled ? "Auto-book is ON — click to turn off" : !isAuthenticated ? "Connect your Resy account to use auto-book" : "Turn on auto-book"}
                 className={`w-10 h-10 rounded-lg flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-charcoal ${
-                  !isAuthenticated ? "bg-stone-100 text-stone-400 cursor-not-allowed" : autoBookEnabled ? "bg-emerald-600 text-white" : "bg-stone-100 text-stone-600 hover:bg-stone-200"
+                  autoBookEnabled ? "bg-emerald-600 text-white" : !isAuthenticated ? "bg-stone-100 text-stone-400 cursor-not-allowed" : "bg-stone-100 text-stone-600 hover:bg-stone-200"
                 }`}
               >
                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">

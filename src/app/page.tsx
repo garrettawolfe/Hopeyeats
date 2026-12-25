@@ -177,8 +177,6 @@ function HomeInner() {
   settingsRef.current = settings;
   const monitoredRef = useRef(monitoredIds);
   monitoredRef.current = monitoredIds;
-  const autoBookRef = useRef(autoBookIds);
-  autoBookRef.current = autoBookIds;
   const mealFilterRef = useRef(mealFilter);
   mealFilterRef.current = mealFilter;
   const resyRef = useRef(resy);
@@ -193,11 +191,26 @@ function HomeInner() {
     });
   }, [user]);
 
-  const alerts = useBackgroundAlerts(settings, monitoredIds, updateSettings);
+  const alerts = useBackgroundAlerts(settings, monitoredIds, updateSettings, useCallback((text: string) => addToast(text, "error", 15_000), [addToast]));
+  // Either the server books or this page does, never both. Until we know which, this page does not.
+  const serverBooks = alerts.bookingOn;
+  const bookingIdsKey = alerts.bookingIds.join(",");
+  const bolts = useMemo(() => (serverBooks ? new Set(bookingIdsKey ? bookingIdsKey.split(",") : []) : autoBookIds), [serverBooks, bookingIdsKey, autoBookIds]);
+  const autoBookRef = useRef<Set<string>>(new Set());
+  autoBookRef.current = alerts.status === null || serverBooks ? new Set() : autoBookIds;
+  const refreshAlertsRef = useRef(alerts.refresh);
+  refreshAlertsRef.current = alerts.refresh;
 
   const persistSelection = useCallback((monitored: Set<string>, autoBook: Set<string>) => {
     updateSettings({ monitoredIds: Array.from(monitored), autoBookIds: Array.from(autoBook) });
   }, [updateSettings]);
+
+  // Once the server books, forget this page's own picks, so they cannot wake up again later.
+  useEffect(() => {
+    if (!serverBooks || autoBookIds.size === 0) return;
+    setAutoBookIds(new Set());
+    updateSettings({ autoBookIds: [] });
+  }, [serverBooks, autoBookIds, updateSettings]);
 
   // Tick for "X ago" labels
   useEffect(() => {
@@ -216,6 +229,7 @@ function HomeInner() {
     const monitored = monitoredRef.current;
     if (!currentSettings || monitored.size === 0 || pollInFlight.current) return;
     pollInFlight.current = true;
+    refreshAlertsRef.current(); // the server may have booked, or another device changed something
     setIsPolling(true);
     setScanProgress(null);
 
@@ -509,10 +523,17 @@ function HomeInner() {
     }
   };
 
+  const changeServerBooking = async (ids: string[], on: boolean) => {
+    const names = ids.map((id) => byId.get(id)?.name ?? id).join(", ");
+    const problem = await alerts.changeBooking(ids, on);
+    if (problem) addToast(on ? `Auto-book is not on for ${names}: ${problem}` : `Could NOT switch off auto-book for ${names}. The server may still book it. ${problem}`, "error", 20_000);
+  };
+
   const toggleMonitor = (id: string) => {
     const nextMonitored = new Set(monitoredIds);
     const nextAuto = new Set(autoBookIds);
     if (nextMonitored.has(id)) {
+      if (serverBooks && bolts.has(id)) void changeServerBooking([id], false);
       nextMonitored.delete(id);
       nextAuto.delete(id);
     } else {
@@ -525,21 +546,31 @@ function HomeInner() {
 
   const toggleAutoBook = (id: string) => {
     const next = new Set(autoBookIds);
-    if (next.has(id)) {
+    if (serverBooks && bolts.has(id)) {
+      void changeServerBooking([id], false);
+      return;
+    }
+    if (!serverBooks && next.has(id)) {
       next.delete(id);
     } else {
       const r = byId.get(id);
-      const days = settings?.preferredDays ?? [];
+      // Say what will really be used: with server booking on, that is the server's copy.
+      const days = (serverBooks ? alerts.status?.filters?.preferredDays : settings?.preferredDays) ?? [];
+      const party = (serverBooks ? alerts.status?.partySize : settings?.partySize) ?? 2;
       if (days.length === 0) {
         addToast("Pick your preferred days and time windows in Settings before turning on auto-book.", "error", 8000);
         return;
       }
       const ok = window.confirm(
         `Turn on auto-book for ${r?.name ?? "this restaurant"}?\n\n` +
-          `The first table for ${settings?.partySize ?? 2} inside your time windows (${days.map((d) => d.slice(0, 3)).join(", ")}) will be booked on your Resy account automatically — including a table that is open right now. ` +
-          `It books one reservation, then turns itself off. It only works while this page is open.`,
+          `The first table for ${party} inside your time windows (${days.map((d) => d.slice(0, 3)).join(", ")}) will be booked on your Resy account automatically — including a table that is open right now. ` +
+          `It books one reservation, then turns itself off. ${serverBooks ? "The server does this even when this page is closed." : "It only works while this page is open, unless you switch on \"Book for me with this page closed\" in Settings."}`,
       );
       if (!ok) return;
+      if (serverBooks) {
+        void changeServerBooking([id], true);
+        return;
+      }
       next.add(id);
     }
     setAutoBookIds(next);
@@ -550,7 +581,7 @@ function HomeInner() {
 
   const debugErrorCount = useMemo(() => debugLog.filter((e) => e.level === "error").length, [debugLog]);
   const monitoredNames = useMemo(() => liveRestaurants.filter((r) => monitoredIds.has(r.id)).map((r) => r.name), [monitoredIds]);
-  const autoBookNames = useMemo(() => liveRestaurants.filter((r) => autoBookIds.has(r.id)).map((r) => r.name), [autoBookIds]);
+  const autoBookNames = useMemo(() => liveRestaurants.filter((r) => bolts.has(r.id)).map((r) => r.name), [bolts]);
 
   const activeFilters = useMemo(() => (settings ? filtersFrom(settings, mealFilter === "brunch") : null), [settings, mealFilter]);
 
@@ -667,8 +698,8 @@ function HomeInner() {
             {newSlotIds.size > 0 && (
               <span className="text-emerald-800 font-bold bg-emerald-100 px-2 py-0.5 rounded-full text-xs">{newSlotIds.size} NEW</span>
             )}
-            {autoBookIds.size > 0 && (
-              <span className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">Auto-book on: {autoBookIds.size}</span>
+            {bolts.size > 0 && (
+              <span className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">Auto-book on: {bolts.size}</span>
             )}
           </div>
           <div className="flex items-center gap-1">
@@ -681,7 +712,7 @@ function HomeInner() {
             </button>
             <button
               type="button"
-              onClick={() => { setMonitoredIds(new Set()); setAutoBookIds(new Set()); persistSelection(new Set(), new Set()); }}
+              onClick={() => { if (serverBooks && bolts.size > 0) void changeServerBooking([...bolts], false); setMonitoredIds(new Set()); setAutoBookIds(new Set()); persistSelection(new Set(), new Set()); }}
               className="text-xs text-stone-600 hover:text-charcoal underline px-2 py-2"
             >
               Clear
@@ -859,7 +890,7 @@ function HomeInner() {
                   externalSlots={filteredExternalSlots[r.id] ?? []}
                   newSlotIds={newSlotIds}
                   isMonitored={monitoredIds.has(r.id)}
-                  autoBookEnabled={autoBookIds.has(r.id)}
+                  autoBookEnabled={bolts.has(r.id)}
                   isAuthenticated={resy.isConnected}
                   onToggleMonitor={toggleMonitor}
                   onToggleAutoBook={toggleAutoBook}
@@ -920,6 +951,7 @@ function HomeInner() {
         resy={resy}
         profile={user}
         alerts={alerts}
+        autoBookIds={Array.from(bolts)}
       />
     </AppShell>
   );

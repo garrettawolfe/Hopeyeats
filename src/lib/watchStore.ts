@@ -49,6 +49,11 @@ export function parseWatchConfig(owner: string, body: unknown): { ok: true; conf
   };
 }
 
+/** Unattended booking needs at least one chosen day; each day then has a bounded window. */
+export function canAutoBook(config: WatchConfig): boolean {
+  return (config.filters.preferredDays ?? []).length > 0;
+}
+
 /** Changes that make old memory meaningless (a different party size sees different tables). */
 export function signatureOf(config: WatchConfig): string {
   return JSON.stringify([config.partySize, config.filters]);
@@ -56,6 +61,22 @@ export function signatureOf(config: WatchConfig): string {
 
 export async function saveWatch(config: WatchConfig): Promise<void> {
   await requireRedis().hset(CONFIGS, { [config.owner]: config });
+}
+
+const queues = new Map<string, Promise<unknown>>();
+
+/**
+ * Run changes to one person's alert and booking settings one after another, in
+ * the order they arrived. Each reads, checks and rewrites the settings, so two at
+ * once could undo each other. (One server process, so a queue in memory is enough.)
+ */
+export function inTurn<T>(owner: string, change: () => Promise<T>): Promise<T> {
+  const run = (queues.get(owner) ?? Promise.resolve()).then(change, change);
+  const done = run.catch(() => {}).then(() => {
+    if (queues.get(owner) === done) queues.delete(owner);
+  });
+  queues.set(owner, done);
+  return run;
 }
 
 /**

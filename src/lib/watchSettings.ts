@@ -49,3 +49,18 @@ export function diffWatchSettings(before: WatchSettings, after: WatchSettings): 
 export function sameWatchSettings(a: WatchSettings, b: WatchSettings): boolean {
   return diffWatchSettings(a, b) === null;
 }
+
+/** One change that does what `older` and then `newer` would have done. */
+export function mergeWatchChanges(older: WatchChange | null, newer: WatchChange): WatchChange {
+  if (!older) return newer;
+  const combine = (a: string[] = [], undone: string[] = [], b: string[] = []) => [...new Set([...a.filter((id) => !undone.includes(id)), ...b])];
+  const add = combine(older.addRestaurants, newer.removeRestaurants, newer.addRestaurants);
+  const remove = combine(older.removeRestaurants, newer.addRestaurants, newer.removeRestaurants);
+  return {
+    ...older,
+    ...newer,
+    ...(older.filters || newer.filters ? { filters: { ...older.filters, ...newer.filters } } : {}),
+    ...(add.length > 0 ? { addRestaurants: add } : { addRestaurants: undefined }),
+    ...(remove.length > 0 ? { removeRestaurants: remove } : { removeRestaurants: undefined }),
+  };
+}

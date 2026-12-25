@@ -9,7 +9,18 @@ const dayNames = (days: string[]) =>
 const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 /** The "with this page closed" part of the ntfy settings, with an honest status. */
-export default function BackgroundAlertsCard({ alerts, topicReady, toggle }: { alerts: BackgroundAlerts; topicReady: boolean; toggle: ReactNode }) {
+interface Props {
+  alerts: BackgroundAlerts;
+  topicReady: boolean;
+  toggle: ReactNode;
+  /** the switch for server-side booking */
+  bookingToggle: ReactNode;
+  resyConnected: boolean;
+  /** how many restaurants have auto-book switched on */
+  autoBookCount: number;
+}
+
+export default function BackgroundAlertsCard({ alerts, topicReady, toggle, bookingToggle, resyConnected, autoBookCount }: Props) {
   const { status, message, busy } = alerts;
   const on = status?.enabled === true;
   return (
@@ -17,7 +28,7 @@ export default function BackgroundAlertsCard({ alerts, topicReady, toggle }: { a
       <div className="flex items-center justify-between gap-3">
         <div>
           <p className="text-sm font-medium text-charcoal">Alerts with this page closed</p>
-          <p className="text-xs text-stone-600">The server keeps watching the restaurants you monitor, using your party size, days and times. It never books.</p>
+          <p className="text-xs text-stone-600">The server keeps watching the restaurants you monitor, using your party size, days and times, and tells your phone when a table opens.</p>
         </div>
         {toggle}
       </div>
@@ -47,6 +58,29 @@ export default function BackgroundAlertsCard({ alerts, topicReady, toggle }: { a
           <button type="button" onClick={alerts.turnOn} disabled={busy} className="px-3 py-2 bg-white border border-amber-300 rounded-lg font-medium disabled:opacity-50">
             Use this device&apos;s settings
           </button>
+        </div>
+      )}
+      {on && (
+        <div className="pt-3 border-t border-stone-200 space-y-1.5">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium text-charcoal">Book for me with this page closed</p>
+              <p className="text-xs text-stone-600">
+                For restaurants with auto-book (the lightning bolt) on, the server books the first table for {status.partySize} inside your days and hours, then tells your phone.
+                One booking per restaurant. Your Resy login is kept on the server, encrypted.
+              </p>
+            </div>
+            {bookingToggle}
+          </div>
+          {alerts.bookingOn ? (
+            <p className="text-xs text-stone-700">
+              {autoBookCount > 0
+                ? `Ready to book ${autoBookCount} restaurant${autoBookCount === 1 ? "" : "s"}, checked ${autoBookCount <= 3 ? "about every 90 seconds" : "every few minutes"}.`
+                : "No restaurant has auto-book on yet. Tap the lightning bolt on a restaurant's card."}
+            </p>
+          ) : (
+            !resyConnected && <p className="text-xs text-amber-800">Connect your Resy account at the top of Settings first.</p>
+          )}
         </div>
       )}
       <button type="button" onClick={alerts.sendTest} disabled={busy || !topicReady} className="px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-medium text-charcoal disabled:opacity-50">

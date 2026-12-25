@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { patchWatchNow } from "@/lib/watchClient";
 import { apiFetch } from "@/lib/clientApi";
 import { loadSettings, saveSettings } from "@/lib/settings";
 
@@ -123,6 +124,10 @@ export function useResyAuth(profile: string | null, onChange?: () => void): UseR
   }, [storeToken]);
 
   const disconnect = useCallback(() => {
+    // The server may hold this login for booking with the page closed: disconnecting ends that too.
+    void patchWatchNow({ stopBooking: true }).then((r) => {
+      if (r.error) window.alert(`Resy is disconnected here, but the server could NOT be told to stop booking for you: ${r.error}\n\nOpen Settings and switch off "Book for me with this page closed".`);
+    });
     storeToken("");
     setState({ status: "disconnected" });
   }, [storeToken]);
