@@ -194,6 +194,8 @@ export default function SettingsDrawer({
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [showCookieSync, setShowCookieSync] = useState(false);
   const [cookieSyncStatus, setCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
+  const [otCookieSyncStatus, setOtCookieSyncStatus] = useState<{ synced: boolean; syncedAt?: string; cookieCount?: number }>({ synced: false });
+  const [showOTCookieSync, setShowOTCookieSync] = useState(false);
   const [cfSniperExpanded, setCfSniperExpanded] = useState(false);
   const [cfNtfyTopic, setCfNtfyTopic] = useState("");
   const [cfEnabledIds, setCfEnabledIds] = useState<Set<string>>(new Set());
@@ -207,6 +209,10 @@ export default function SettingsDrawer({
     fetch("/api/resy-cookies")
       .then((r) => r.json())
       .then((d) => setCookieSyncStatus(d))
+      .catch(() => {});
+    fetch("/api/ot-cookies")
+      .then((r) => r.json())
+      .then((d) => setOtCookieSyncStatus(d))
       .catch(() => {});
     fetch("/api/cf-sync")
       .then((r) => r.json())
@@ -495,6 +501,74 @@ export default function SettingsDrawer({
                   </>
                 )}
                 {loginError && <p className="text-xs text-red-500">{loginError}</p>}
+              </div>
+            )}
+          </section>
+
+          {/* OpenTable Cookies */}
+          <section className="mb-6">
+            <h3 className="text-sm font-semibold text-charcoal uppercase tracking-wider mb-2">OpenTable Session</h3>
+            <div className="space-y-2">
+              <button
+                onClick={() => setShowOTCookieSync(true)}
+                className="w-full flex items-center justify-center gap-2 px-3 py-3 bg-charcoal text-white rounded-xl text-sm font-medium hover:bg-charcoal/80 transition-colors"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                </svg>
+                Sync from OpenTable.com
+              </button>
+              <div className="flex items-center justify-between">
+                <p className="text-[10px] text-stone-400">Required to monitor OpenTable availability.</p>
+                {otCookieSyncStatus.synced ? (
+                  <span className="text-[10px] text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded-full shrink-0 ml-2 whitespace-nowrap">
+                    {otCookieSyncStatus.cookieCount} cookies active
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-stone-400 shrink-0 ml-2">not synced</span>
+                )}
+              </div>
+            </div>
+            {showOTCookieSync && (
+              <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-xl space-y-2">
+                <p className="text-xs font-medium text-blue-800">Sync OpenTable Cookies</p>
+                <ol className="text-[11px] text-blue-700 space-y-1 list-decimal list-inside">
+                  <li>Open <a href="https://www.opentable.com" target="_blank" rel="noopener noreferrer" className="underline font-medium">opentable.com</a> and log in</li>
+                  <li>Open the browser console (F12 → Console)</li>
+                  <li>Paste and run this bookmarklet code:</li>
+                </ol>
+                <div className="bg-white border border-blue-200 rounded-lg p-2 font-mono text-[9px] text-stone-600 overflow-x-auto select-all cursor-text whitespace-pre-wrap break-all">
+                  {`(function(){var c=document.cookie;fetch("${typeof window !== "undefined" ? window.location.origin : ""}/api/ot-cookies",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cookies:c})}).then(function(r){return r.json()}).then(function(d){alert(d.ok?"OpenTable cookies synced! "+d.count+" cookies saved.":"Sync failed: "+d.error)}).catch(function(e){alert("Error: "+e.message)})})();`}
+                </div>
+                <p className="text-[10px] text-blue-600">Or paste the JSON response here:</p>
+                <textarea
+                  className="w-full text-[10px] p-2 border border-blue-200 rounded-lg bg-white font-mono resize-none"
+                  rows={3}
+                  placeholder={'{"cookies":"..."}'}
+                  onChange={async (e) => {
+                    const val = e.target.value.trim();
+                    if (!val) return;
+                    try {
+                      const parsed = JSON.parse(val);
+                      const res = await fetch("/api/ot-cookies", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ cookies: parsed.cookies }),
+                      });
+                      const data = await res.json();
+                      if (data.ok) {
+                        setOtCookieSyncStatus({ synced: true, cookieCount: data.count });
+                        setShowOTCookieSync(false);
+                      }
+                    } catch {}
+                  }}
+                />
+                <button
+                  onClick={() => setShowOTCookieSync(false)}
+                  className="text-xs text-stone-400 hover:text-stone-600"
+                >
+                  Close
+                </button>
               </div>
             )}
           </section>
