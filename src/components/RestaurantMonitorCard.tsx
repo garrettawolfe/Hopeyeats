@@ -3,7 +3,8 @@
 import type { Restaurant } from "@/data/restaurants";
 import type { AvailabilitySlot } from "@/lib/resyApi";
 import type { ExternalSlot } from "@/lib/externalMonitor";
-import { openTableRestaurantUrl, sevenRoomsBookingUrl } from "@/lib/externalMonitor";
+import { doorDashReservationUrl, openTableRestaurantUrl, sevenRoomsBookingUrl } from "@/lib/externalMonitor";
+import type { CompanionResult } from "@/lib/useCompanion";
 
 function formatTime12(time24: string): string {
   if (!time24) return "";
@@ -42,6 +43,8 @@ interface Props {
   bookingInProgress: string | null;
   check: CardCheckState | null;
   partySize: number;
+  /** what the Chrome companion saw on OpenTable or DoorDash, already filtered */
+  companion?: CompanionResult;
   /** where to go to book/check on the platform itself (non-Resy restaurants) */
   platformLinks: Array<{ label: string; url: string }>;
 }
@@ -51,6 +54,8 @@ const PLATFORM: Record<string, { label: string; className: string } | undefined>
   sevenrooms: { label: "SevenRooms", className: "text-purple-800 bg-purple-50 border-purple-200" },
   doordash: { label: "DoorDash", className: "text-orange-800 bg-orange-50 border-orange-200" },
 };
+
+const clockTime = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 function groupByDate<T extends { date: string }>(items: T[]): Array<[string, T[]]> {
   const map = new Map<string, T[]>();
@@ -104,14 +109,22 @@ export default function RestaurantMonitorCard({
   bookingInProgress,
   check,
   partySize,
+  companion,
   platformLinks,
 }: Props) {
   const method = restaurant.reservationMethod;
   const isExternal = method === "opentable" || method === "sevenrooms" || method === "doordash";
   const platform = PLATFORM[method];
-  const hasSlots = isExternal ? externalSlots.length > 0 : slots.length > 0;
+  const seen = companion?.slots ?? [];
+  const hasSlots = isExternal ? externalSlots.length > 0 || seen.length > 0 : slots.length > 0;
   const newCount = slots.filter((s) => newSlotIds.has(s.id)).length;
-  const line = isMonitored ? statusLine(restaurant, check, isExternal, hasSlots) : null;
+  const line = !isMonitored
+    ? null
+    : companion?.platform === "opentable" && companion.checkedAt
+      ? { text: `${seen.length > 0 ? "Checked" : "No openings in your windows on the dates seen so far"} in your Chrome, last at ${clockTime(companion.checkedAt)}`, tone: "muted" as const }
+      : companion?.platform === "opentable" && companion.problem
+        ? { text: "Your Chrome opened this page but could not read it. This does not mean it is fully booked.", tone: "warn" as const }
+        : statusLine(restaurant, check, isExternal, externalSlots.length > 0);
   const links: Array<[string, string | null]> = [
     ["Menu", restaurant.menuUrl],
     ["Instagram", restaurant.instagramUrl],
@@ -225,6 +238,38 @@ export default function RestaurantMonitorCard({
                       </a>
                     );
                   })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Seen by the Chrome companion */}
+      {companion && seen.length > 0 && (
+        <div className="border-t border-stone-100 px-3 sm:px-5 py-3 bg-stone-50/60">
+          <p className="text-xs font-medium text-emerald-800 mb-2">
+            {seen.length} slot{seen.length !== 1 ? "s" : ""} for {partySize} on {PLATFORM[companion.platform]!.label}, seen in your Chrome
+          </p>
+          <div className="space-y-2 max-h-64 overflow-y-auto">
+            {groupByDate(seen).map(([date, dateSlots]) => (
+              <div key={date}>
+                <p className="text-[11px] font-semibold text-stone-600 uppercase tracking-wide mb-1">
+                  {formatDate(date)} <span className="font-normal normal-case">at {clockTime(dateSlots[0].seenAt)}</span>
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {dateSlots.map((slot) => (
+                    <a
+                      key={slot.time}
+                      href={companion.platform === "opentable" ? openTableRestaurantUrl(restaurant.openTableSlug!, date, slot.time, partySize) : doorDashReservationUrl(restaurant.sevenRoomsVenueId!)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center min-h-[36px] px-2.5 py-1.5 rounded-md text-sm border bg-white border-stone-300 text-charcoal hover:bg-stone-50"
+                    >
+                      {formatTime12(slot.time)}
+                      <span className="sr-only"> on {formatDate(date)}, opens {PLATFORM[companion.platform]!.label} in a new tab</span>
+                    </a>
+                  ))}
                 </div>
               </div>
             ))}

@@ -17,7 +17,7 @@ const PLATFORMS = [
   {
     key: "opentable",
     name: "OpenTable",
-    how: "Open the restaurant, pick your party, date and time, and tap \"Notify me\" when it is full. This app cannot see OpenTable tables, so this is the only way to hear about them.",
+    how: "Open the restaurant, pick your party, date and time, and tap \"Notify me\" when it is full. It works even when the Chrome companion is not running.",
     list: openTable,
     link: (r: (typeof restaurants)[number], party: number) => (r.openTableSlug ? openTableRestaurantUrl(r.openTableSlug) : platformLinks(r, party)[0]?.url),
   },
@@ -38,8 +38,8 @@ const PLATFORMS = [
 ] as const;
 
 /**
- * OpenTable, SevenRooms and DoorDash give individuals no way to connect an app
- * for booking, so this is a checklist for switching on each one's own alerts.
+ * A checklist for switching on OpenTable's, SevenRooms' and DoorDash's own
+ * alerts, which work when the Chrome companion is not running.
  */
 export default function PlatformAlerts({ partySize, done, onChange }: Props) {
   const set = new Set(done);
@@ -51,7 +51,7 @@ export default function PlatformAlerts({ partySize, done, onChange }: Props) {
   return (
     <div className="space-y-2">
       <p className="text-xs text-stone-700 leading-relaxed">
-        These three do not let a personal app sign in or book for you. What works is their own alerts: switch one on per restaurant and tick it off here.
+        As a backup, switch on each platform's own alerts, one per restaurant, and tick them off here.
       </p>
       {PLATFORMS.map((p) => {
         const count = p.list.filter((r) => set.has(`${p.key}:${r.id}`)).length;

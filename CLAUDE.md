@@ -22,7 +22,8 @@ There is no lint script. `npm run typecheck`, `npm test` and `npm run build` mus
 |----------|-----------|---------|
 | **Resy** | Yes — venue calendar + `/4/find`, anonymous. Resy's bot protection (Imperva) can refuse the server; that is reported as "could not check", never as "no tables". | Yes — on the user's own Resy token: tap-to-book, auto-book (page open), scheduled snipe (QStash), drop-time Worker (Cloudflare). |
 | **SevenRooms** | Yes — public widget endpoint `api-yoa/availability/widget/range` (exactly 1 or 3 days per request; anything else is refused). DoorDash-listed restaurants are SevenRooms venues, so they are covered here; DoorDash itself may show a different allocation. | No. Deep link to SevenRooms / DoorDash. |
-| **OpenTable** | Best effort. OpenTable normally blocks server requests; cards then say "blocked" and link out. The optional cookie sync is experimental and unproven. | No. Deep link. |
+| **OpenTable** | From the owner's own Chrome, by the companion extension (`extension/`). The server is blocked; without the companion, cards say so and link out. | The companion opens the page with date and party filled in; the person picks a time and finishes. |
+| **DoorDash** | Same companion, for the restaurants in `ON_DOORDASH`. | Same. |
 
 The Live page's monitoring and auto-book run **only while it is open in a browser**. Background phone alerts (ntfy), scheduled snipes and the Worker run without one. Background alerts only book when the user has switched on server-side booking, which stores their Resy login encrypted; then restaurants marked for auto-book are checked every round and the first table inside the user's days and hours is booked, once per restaurant.
 
@@ -30,12 +31,12 @@ Do not add CAPTCHA solving, proxy rotation or other ways around bot protection. 
 
 ## Security model
 
-- One shared password, `APP_PASSWORD` (env). `POST /api/session` checks it in constant time, rate-limits guesses, and sets a signed HttpOnly `SameSite=Lax` cookie (`hy_session`, 30 days). The typed first name selects the settings profile and scopes server-side data (snipes, notify log, synced cookies).
+- One shared password, `APP_PASSWORD` (env). `POST /api/session` checks it in constant time, rate-limits guesses, and sets a signed HttpOnly `SameSite=Lax` cookie (`hy_session`, 30 days). The typed first name selects the settings profile and scopes server-side data (snipes, notify log, companion results).
 - **Every API route must start with `requireSession(request)`** from `src/lib/auth.ts`. `src/__tests__/routeGuards.test.ts` discovers routes from disk and fails if one answers an anonymous caller with anything but 401 (or 503 when `APP_PASSWORD` is unset). Exemptions: `/api/session` (login) and `/api/cron/*` (QStash signature via `verifyQStashSignature`, no dev bypass).
 - Missing `APP_PASSWORD` ⇒ every route answers 503 with a message naming the variable. The old password that was hardcoded in the client is rejected even if configured.
 - The server never remembers a "current Resy user". Each request carries the caller's own Resy token; caches in `resyBooking.ts` are keyed by token hash.
 - Scheduled snipes store the Resy token encrypted (`sealSecret`), the QStash payload is only `{ snipeId }`, and `toPublicSnipe` is an allow-list.
-- The OpenTable cookie-sync script runs on opentable.com, so it authenticates with a 10-minute single-scope token from `/api/sync-token`, not the session cookie.
+- The Chrome companion authenticates with a pairing key (`wpc_…`, only its hash is stored) that opens `/api/companion` GET/POST and nothing else.
 - Route files may only export HTTP handlers and route config — put helpers in `src/lib`.
 
 ## Architecture
@@ -58,7 +59,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 
 | File | Purpose |
 |------|---------|
-| `auth.ts` | Password check, signed tokens, `requireSession`, sync tokens, login throttle, `sealSecret`/`openSecret` |
+| `auth.ts` | Password check, signed tokens, `requireSession`, login throttle, `sealSecret`/`openSecret` |
 | `nyTime.ts` | New York dates, DST-correct `zonedTimeToUtc`, `nextDropInstant`, `diningDateForNextDrop`, `parseBookingTimeTo24`. Use these instead of `toISOString()` or fixed UTC offsets. |
 | `appUrl.ts` | `getPublicAppUrl()` (`APP_URL` → `RAILWAY_PUBLIC_DOMAIN`; throws in production otherwise), `isSafeOutboundUrl()` |
 | `resyFetch.ts` | The one door to Resy. With `RESY_VIA_WORKER=1` every Resy request is made by the owner's Cloudflare Worker (`POST /fetch`), because Resy refuses Railway's address but accepts Cloudflare's. One fixed route: if Resy refuses that too, say so and stop. Never call `fetch` on a Resy URL directly. |
@@ -76,6 +77,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `watchSettings.ts`, `pushDedupe.ts` | A device saves only what changed on it (PATCH), so devices do not overwrite each other; the page and the watcher never push the same table twice |
 | `watchStore.ts` | Per-user alert settings and memory in Redis; one server process per round |
 | `resyCheck.ts`, `sevenRoomsCheck.ts` | One restaurant check, shared by the page's routes and the watcher |
+| `companion.ts` | Which OpenTable/DoorDash page the Chrome companion opens next (releases first, then longest ago), what is news, pairing keys, an hour's rest after a bot check |
 | `bookingLock.ts` | Per-account, per-date booking lock shared by snipes, auto-book and tap-to-book |
 | `snipeRunner.ts` | The snipe loop (pure, dependency-injected, heavily tested) |
 | `snipeStore.ts` / `snipeValidation.ts` | Snipes in Redis (one hash field each, atomic run claim), request validation |
@@ -91,7 +93,6 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | Route | Purpose |
 |-------|---------|
 | `session` | Sign in / who am I / sign out |
-| `sync-token` | Short-lived token for the OpenTable cookie-sync script |
 | `resy-auth` | Validate a Resy token or exchange email+password for one (nothing stored server-side) |
 | `resy-monitor` | NDJSON stream: per-restaurant results with `status`, auto-book events |
 | `resy-book` | Book one slot on the caller's Resy account |
@@ -101,9 +102,14 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `drop-times` | Release times the server has seen for itself |
 | `timer-test` | "Test the timer" on the Snipe tab: a real delayed QStash call to the snipe callback that books nothing |
 | `opentable-monitor`, `sevenrooms-monitor` | External availability with explicit `status` per restaurant |
-| `resy-cookies`, `ot-cookies` | Optional per-user cookie sync |
+| `resy-cookies` | Optional per-user cookie sync |
+| `companion` | Chrome companion: next page to open, what it saw, pairing |
 | `watch` | Background alerts: status, on/update, off, test push |
 | `cf-sync` | Push config to / read status from the Cloudflare Worker |
+
+### Chrome companion (`extension/`)
+
+`background.js` (one page every ~90 s in its own window, every 12 s while a restaurant releases) and `reader.js` (injected; reads the visible times). The reader only clicks date and party choices, never a time or a reserve button, and never answers a bot check. It reports `ok` only when restaurant, date and party are confirmed; otherwise it sends a masked outline of the page, readable at `GET /api/companion?layouts=1`, which is how to adapt it to the real pages. `node scripts/test-companion.cjs` runs it in Chromium against stand-in pages.
 
 ### Cloudflare Worker (`cf-worker/`)
 

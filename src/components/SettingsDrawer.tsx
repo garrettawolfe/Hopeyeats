@@ -1,8 +1,10 @@
 "use client";
 
+import type { Companion } from "@/lib/useCompanion";
 import { useEffect, useId, useRef, useState } from "react";
 import { restaurants } from "@/data/restaurants";
 import BackgroundAlertsCard from "@/components/BackgroundAlertsCard";
+import CompanionCard from "@/components/CompanionCard";
 import PlatformAlerts from "@/components/PlatformAlerts";
 import ResyConnectCard from "@/components/ResyConnectCard";
 import ResyCookieSync from "@/components/ResyCookieSync";
@@ -23,6 +25,7 @@ interface Props {
   alerts: BackgroundAlerts;
   /** restaurants whose lightning bolt is on */
   autoBookIds: string[];
+  companion: Companion;
 }
 
 interface CookieStatus {
@@ -70,7 +73,7 @@ function randomTopic(): string {
   return `eats-${Array.from(bytes, (b) => (b % 36).toString(36)).join("")}`;
 }
 
-export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile, alerts, autoBookIds }: Props) {
+export default function SettingsDrawer({ open, onClose, settings, onSettingsChange, resy, profile, alerts, autoBookIds, companion }: Props) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
   const lastFocused = useRef<HTMLElement | null>(null);
@@ -80,12 +83,6 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
 
   const [showCookieSync, setShowCookieSync] = useState(false);
   const [resyCookies, setResyCookies] = useState<CookieStatus>({ synced: false });
-  const [otCookies, setOtCookies] = useState<CookieStatus>({ synced: false });
-  const [otScript, setOtScript] = useState<string | null>(null);
-  const [otPaste, setOtPaste] = useState("");
-  const [otMessage, setOtMessage] = useState<{ ok: boolean; text: string } | null>(null);
-  const [otBusy, setOtBusy] = useState(false);
-  const [showOtSync, setShowOtSync] = useState(false);
 
   const [workerOpen, setWorkerOpen] = useState(false);
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus | null>(null);
@@ -112,7 +109,6 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
   };
   const loadStatuses = () => {
     apiFetch("/api/resy-cookies").then((r) => r.json()).then(setResyCookies).catch(() => {});
-    apiFetch("/api/ot-cookies").then((r) => r.json()).then(setOtCookies).catch(() => {});
     apiFetch("/api/cf-sync").then((r) => r.json()).then(setWorkerStatus).catch(() => setWorkerStatus({ reachable: false, reason: "Could not load Worker status." }));
   };
 
@@ -151,65 +147,6 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
         preferredDays: [...settings.preferredDays, day],
         dayTimeWindows: { ...settings.dayTimeWindows, [day]: settings.dayTimeWindows[day] ?? { ...DEFAULT_DAY_WINDOW } },
       });
-    }
-  };
-
-  // ── OpenTable cookie sync ──
-  const generateOtScript = async () => {
-    setOtBusy(true);
-    setOtMessage(null);
-    try {
-      const res = await apiFetch("/api/sync-token", { method: "POST" });
-      const data = (await res.json()) as { token?: string; error?: string };
-      if (!res.ok || !data.token) {
-        setOtMessage({ ok: false, text: data.error ?? "Could not create a sync token." });
-        return;
-      }
-      const endpoint = `${window.location.origin}/api/ot-cookies`;
-      setOtScript(
-        `(function(){fetch(${JSON.stringify(endpoint)},{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({cookies:document.cookie,syncToken:${JSON.stringify(data.token)}})}).then(function(r){return r.json()}).then(function(d){alert(d.ok?"Synced "+d.count+" OpenTable cookies.":"Sync failed: "+d.error)}).catch(function(e){alert("Sync failed: "+e.message)})})();`,
-      );
-    } catch {
-      setOtMessage({ ok: false, text: "Network error." });
-    } finally {
-      setOtBusy(false);
-    }
-  };
-
-  const submitOtPaste = async () => {
-    const raw = otPaste.trim();
-    if (!raw) return;
-    let cookies = raw;
-    if (raw.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(raw) as { cookies?: unknown };
-        if (typeof parsed.cookies !== "string") throw new Error("missing cookies");
-        cookies = parsed.cookies;
-      } catch {
-        setOtMessage({ ok: false, text: "That is not valid JSON with a \"cookies\" field. Paste the output of document.cookie instead." });
-        return;
-      }
-    }
-    setOtBusy(true);
-    setOtMessage(null);
-    try {
-      const res = await apiFetch("/api/ot-cookies", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cookies }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; count?: number; error?: string };
-      if (res.ok && data.ok) {
-        setOtMessage({ ok: true, text: `Saved ${data.count} cookies.` });
-        setOtPaste("");
-        loadStatuses();
-      } else {
-        setOtMessage({ ok: false, text: data.error ?? `Save failed (HTTP ${res.status}).` });
-      }
-    } catch {
-      setOtMessage({ ok: false, text: "Network error." });
-    } finally {
-      setOtBusy(false);
     }
   };
 
@@ -588,82 +525,8 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
           {/* Other platforms */}
           <section className="mb-7">
             <SectionTitle>OpenTable, SevenRooms, DoorDash</SectionTitle>
+            <CompanionCard companion={companion} alertsOn={alerts.status?.enabled === true} />
             <PlatformAlerts partySize={settings.partySize} done={settings.platformAlerts} onChange={(platformAlerts) => update({ platformAlerts })} />
-
-            <button
-              type="button"
-              onClick={() => setShowOtSync((v) => !v)}
-              aria-expanded={showOtSync}
-              className="mt-2 text-xs text-stone-700 underline py-2"
-            >
-              {showOtSync ? "Hide" : "Show"} experimental OpenTable cookie sync
-            </button>
-            {showOtSync && (
-              <div className="mt-1 p-3 bg-blue-50 border border-blue-200 rounded-xl space-y-2 text-xs text-blue-900">
-                <p>
-                  <strong>Experimental and unproven.</strong> This sends the cookies your browser has for opentable.com to this server, which then includes them in its availability requests.
-                  It has not been shown to get past OpenTable&apos;s blocking. A script can only read <code>document.cookie</code>, which leaves out HttpOnly cookies (including sign-in cookies), so the server never receives your full session.
-                  Cookies are kept for 24 hours.
-                </p>
-                <p>
-                  Status: {otCookies.synced ? `${otCookies.cookieCount} cookies saved` : "nothing saved"}
-                  {otCookies.synced && (
-                    <button type="button" onClick={() => clearCookies("/api/ot-cookies")} className="ml-2 underline px-1 py-1">Remove</button>
-                  )}
-                </p>
-                <ol className="list-decimal list-inside space-y-1">
-                  <li>
-                    <button type="button" onClick={generateOtScript} disabled={otBusy} className="px-3 py-1.5 bg-white border border-blue-300 rounded-lg font-medium disabled:opacity-50">
-                      Generate a sync script
-                    </button>{" "}
-                    (works for 10 minutes).
-                  </li>
-                  <li>Open <a href="https://www.opentable.com" target="_blank" rel="noopener noreferrer" className="underline font-medium">opentable.com</a> on a desktop browser, then DevTools → Console.</li>
-                  <li>Paste the script and press Enter. An alert says whether it worked.</li>
-                </ol>
-                {otScript && (
-                  <div>
-                    <textarea
-                      readOnly
-                      aria-label="OpenTable sync script"
-                      value={otScript}
-                      rows={4}
-                      onFocus={(e) => e.currentTarget.select()}
-                      className="w-full p-2 border border-blue-200 rounded-lg bg-white font-mono text-[11px] text-stone-700 break-all"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => navigator.clipboard?.writeText(otScript).then(() => setOtMessage({ ok: true, text: "Script copied." })).catch(() => setOtMessage({ ok: false, text: "Could not copy — select the text and copy it manually." }))}
-                      className="mt-1 px-3 py-1.5 bg-white border border-blue-300 rounded-lg font-medium"
-                    >
-                      Copy script
-                    </button>
-                  </div>
-                )}
-                <div>
-                  <label htmlFor="ot-paste" className="block mb-1">Or paste the output of <code>document.cookie</code> from opentable.com:</label>
-                  <textarea
-                    id="ot-paste"
-                    value={otPaste}
-                    onChange={(e) => setOtPaste(e.target.value)}
-                    rows={2}
-                    spellCheck={false}
-                    className="w-full p-2 border border-blue-200 rounded-lg bg-white font-mono text-[11px] text-stone-700"
-                  />
-                  <button
-                    type="button"
-                    onClick={submitOtPaste}
-                    disabled={otBusy || !otPaste.trim()}
-                    className="mt-1 px-3 py-1.5 bg-charcoal text-white rounded-lg font-medium disabled:opacity-50"
-                  >
-                    Save cookies
-                  </button>
-                </div>
-                {otMessage && (
-                  <p role={otMessage.ok ? "status" : "alert"} className={otMessage.ok ? "text-emerald-800" : "text-red-700"}>{otMessage.text}</p>
-                )}
-              </div>
-            )}
           </section>
 
           {/* Drop-time Worker */}

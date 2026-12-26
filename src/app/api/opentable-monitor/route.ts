@@ -11,7 +11,6 @@ import {
 } from "@/lib/externalMonitor";
 import { nyForwardDates } from "@/lib/nyTime";
 import { filterDatesByPreference, type TimeFilters } from "@/lib/slotFilters";
-import { loadSyncedCookies } from "@/lib/syncedCookies";
 
 export const maxDuration = 60;
 
@@ -25,14 +24,13 @@ let blockedUntil = 0;
 
 type DateOutcome = { ok: true; slots: ExternalSlot[] } | { ok: false; reason: "blocked" | "error" };
 
-async function fetchDate(rid: number, date: string, partySize: number, cookieHeader?: string): Promise<DateOutcome> {
+async function fetchDate(rid: number, date: string, partySize: number): Promise<DateOutcome> {
   try {
     const headers: Record<string, string> = {
       "User-Agent": BROWSER_UA,
       Accept: "application/json",
       Referer: "https://www.opentable.com/",
     };
-    if (cookieHeader) headers.Cookie = cookieHeader;
     const res = await fetch(openTableAvailabilityUrl(rid, date, partySize), {
       headers,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -72,7 +70,6 @@ export async function POST(request: Request) {
   const targets = restaurants.filter(
     (r) => r.reservationMethod === "opentable" && (!body.restaurantIds || body.restaurantIds.includes(r.id)),
   );
-  const cookieHeader = (await loadSyncedCookies("opentable", session.userKey))?.raw;
   const dates = filterDatesByPreference(nyForwardDates(14, new Date(), 1), body.timeFilters).slice(0, MAX_DATES_PER_RESTAURANT);
 
   const encoder = new TextEncoder();
@@ -100,7 +97,7 @@ export async function POST(request: Request) {
         } else {
           const outcomes: DateOutcome[] = [];
           for (const date of dates) {
-            const outcome = await fetchDate(r.openTableRid, date, partySize, cookieHeader);
+            const outcome = await fetchDate(r.openTableRid, date, partySize);
             outcomes.push(outcome);
             if (!outcome.ok && outcome.reason === "blocked") {
               blocked = true;

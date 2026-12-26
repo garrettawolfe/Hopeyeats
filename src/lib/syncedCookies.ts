@@ -8,7 +8,7 @@
 
 import { getRedis } from "@/lib/redis";
 
-export type CookieSite = "resy" | "opentable";
+export type CookieSite = "resy";
 
 export interface SyncedCookies {
   raw: string;

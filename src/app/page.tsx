@@ -7,6 +7,7 @@ import type { MonitorPollResult, SerializableSlotDiff } from "@/lib/resyMonitor"
 import type { NotificationConfig } from "@/lib/notifications";
 import type { ExternalSlot, ExternalStatus } from "@/lib/externalMonitor";
 import { platformLinks } from "@/lib/externalMonitor";
+import { useCompanion, type CompanionResult } from "@/lib/useCompanion";
 import {
   DEFAULT_BRUNCH_TIME_WINDOWS,
   loadSettings,
@@ -121,6 +122,7 @@ function HomeInner() {
   const [autoBookIds, setAutoBookIds] = useState<Set<string>>(new Set());
 
   const [allSlots, setAllSlots] = useState<Map<string, AvailabilitySlot[]>>(new Map());
+  const companion = useCompanion();
   const [externalSlots, setExternalSlots] = useState<Record<string, ExternalSlot[]>>({});
   const [checkStates, setCheckStates] = useState<Record<string, CardCheckState>>({});
   const [newSlotIds, setNewSlotIds] = useState<Set<string>>(new Set());
@@ -597,9 +599,15 @@ function HomeInner() {
     return out;
   }, [externalSlots, activeFilters]);
 
+  const companionResults = useMemo(() => {
+    const out: Record<string, CompanionResult> = {};
+    for (const [id, r] of Object.entries(companion.status?.results ?? {})) out[id] = activeFilters ? { ...r, slots: r.slots.filter((s) => slotMatchesFilters(s, activeFilters)) } : r;
+    return out;
+  }, [companion.status, activeFilters]);
+
   const slotCount = useCallback(
-    (id: string) => (isResy(id) ? filteredResySlots.get(id)?.length ?? 0 : filteredExternalSlots[id]?.length ?? 0),
-    [filteredResySlots, filteredExternalSlots],
+    (id: string) => (isResy(id) ? filteredResySlots.get(id)?.length ?? 0 : (filteredExternalSlots[id]?.length ?? 0) + (companionResults[id]?.slots.length ?? 0)),
+    [filteredResySlots, filteredExternalSlots, companionResults],
   );
 
   const sorted = useMemo(() => {
@@ -898,6 +906,7 @@ function HomeInner() {
                   bookingInProgress={bookingInProgress}
                   check={checkStates[r.id] ?? null}
                   partySize={partySize}
+                  companion={companionResults[r.id]}
                   platformLinks={isResy(r.id) ? [] : platformLinks(r, partySize)}
                 />
               </li>
@@ -952,6 +961,7 @@ function HomeInner() {
         profile={user}
         alerts={alerts}
         autoBookIds={Array.from(bolts)}
+        companion={companion}
       />
     </AppShell>
   );

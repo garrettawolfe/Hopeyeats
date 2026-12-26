@@ -6,13 +6,11 @@ import {
   getAuthConfig,
   isSameOrigin,
   issueSessionToken,
-  issueSyncToken,
   loginLockoutSeconds,
   openSecret,
   passwordMatches,
   recordLoginFailure,
   requireSession,
-  requireSessionOrSyncToken,
   sanitizeUserName,
   sealSecret,
   signToken,
@@ -83,7 +81,7 @@ describe("signed tokens", () => {
   it("rejects expired, tampered, wrong-key, wrong-scope and malformed tokens", () => {
     const t = signToken({ u: "Hope", exp: now + 60, s: "session" }, c.signingKey);
     expect(verifyToken(t, "session", c.signingKey, now + 61)).toBeNull();
-    expect(verifyToken(t, "sync:ot-cookies", c.signingKey, now)).toBeNull();
+    expect(verifyToken(t, "other" as never, c.signingKey, now)).toBeNull();
     const other = okConfig({ APP_PASSWORD: "another long password" } as unknown as NodeJS.ProcessEnv);
     expect(verifyToken(t, "session", other.signingKey, now)).toBeNull();
 
@@ -148,11 +146,6 @@ describe("requireSession (the shared API guard)", () => {
     expect(requireSession(req({ cookie: `${SESSION_COOKIE}=${token}` })).ok).toBe(false);
   });
 
-  it("does not accept a sync token as a session", () => {
-    const { token } = issueSyncToken("Hope", "sync:ot-cookies", okConfig());
-    expect(requireSession(req({ cookie: `${SESSION_COOKIE}=${token}` })).ok).toBe(false);
-  });
-
   it("rejects cross-site state-changing requests even with a valid cookie", () => {
     const token = issueSessionToken("Hope", okConfig());
     const cookie = `${SESSION_COOKIE}=${token}`;
@@ -169,42 +162,6 @@ describe("requireSession (the shared API guard)", () => {
       headers: { host: "localhost:8080", "x-forwarded-host": "app.up.railway.app", origin: "https://app.up.railway.app" },
     });
     expect(isSameOrigin(r)).toBe(true);
-  });
-});
-
-describe("sync tokens (cross-origin cookie sync)", () => {
-  const saved = { ...process.env };
-  beforeEach(() => {
-    process.env.APP_PASSWORD = "correct horse battery";
-  });
-  afterEach(() => {
-    process.env = { ...saved };
-  });
-  const crossOriginPost = () =>
-    new Request("https://app.example.com/api/ot-cookies", {
-      method: "POST",
-      headers: { host: "app.example.com", origin: "https://www.opentable.com" },
-    });
-
-  it("lets a cross-origin request through with a valid sync token, as that user", () => {
-    const { token, expiresAt } = issueSyncToken("Hope", "sync:ot-cookies", okConfig());
-    expect(expiresAt - Math.floor(Date.now() / 1000)).toBeLessThanOrEqual(600);
-    expect(requireSessionOrSyncToken(crossOriginPost(), token, "sync:ot-cookies")).toMatchObject({ ok: true, userKey: "hope" });
-  });
-
-  it("rejects a session token used as a sync token, and a bad token", () => {
-    const session = issueSessionToken("Hope", okConfig());
-    for (const t of [session, "garbage"]) {
-      const g = requireSessionOrSyncToken(crossOriginPost(), t, "sync:ot-cookies");
-      expect(g.ok).toBe(false);
-      if (!g.ok) expect(g.response.status).toBe(401);
-    }
-  });
-
-  it("without a token falls back to the normal guard (cross-origin → 403, no cookie → 401)", () => {
-    const g = requireSessionOrSyncToken(crossOriginPost(), undefined, "sync:ot-cookies");
-    expect(g.ok).toBe(false);
-    if (!g.ok) expect(g.response.status).toBe(403);
   });
 });
 

@@ -9,22 +9,20 @@
  * If APP_PASSWORD is missing or unusable the app FAILS CLOSED: every guarded
  * route answers 503 with a message that says what to set.
  *
- * Tokens are "v1.<base64url payload>.<base64url HMAC-SHA256>". The same format
- * is used for short-lived, single-purpose sync tokens (see issueSyncToken).
+ * Session tokens are "v1.<base64url payload>.<base64url HMAC-SHA256>".
  */
 
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const SESSION_COOKIE = "hy_session";
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
-export const SYNC_TOKEN_TTL_SECONDS = 10 * 60; // 10 minutes
 const MIN_PASSWORD_LENGTH = 10;
 
 // SHA-256 of the password that used to be hardcoded in the client bundle and is
 // therefore public in the git history. It must never be accepted again.
 const LEAKED_PASSWORD_SHA256 = "bb268f80b7a780b35454ba9f98ab60f4c266c805dada0be992a35e13dd934a7d";
 
-export type TokenScope = "session" | "sync:ot-cookies";
+export type TokenScope = "session";
 
 export interface TokenPayload {
   /** user (profile) name */
@@ -163,16 +161,6 @@ export function issueSessionToken(user: string, config: AuthConfig & { ok: true 
   );
 }
 
-/** Short-lived token for the cross-origin cookie-sync script. Grants one scope only. */
-export function issueSyncToken(
-  user: string,
-  scope: Exclude<TokenScope, "session">,
-  config: AuthConfig & { ok: true },
-): { token: string; expiresAt: number } {
-  const exp = Math.floor(Date.now() / 1000) + SYNC_TOKEN_TTL_SECONDS;
-  return { token: signToken({ u: user, exp, s: scope }, config.signingKey), expiresAt: exp };
-}
-
 function json(body: unknown, status: number, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -231,34 +219,6 @@ export function requireSession(request: Request, extraHeaders?: Record<string, s
     return { ok: false, response: json({ error: "Not signed in", code: "unauthenticated" }, 401, extraHeaders) };
   }
   return { ok: true, user: payload.u, userKey: userKey(payload.u) };
-}
-
-/**
- * Guard for the cookie-sync endpoint, which a script running on another site
- * calls. Accepts a normal session, or a valid short-lived sync token for
- * exactly this scope. The sync token grants nothing else.
- */
-export function requireSessionOrSyncToken(
-  request: Request,
-  syncToken: unknown,
-  scope: Exclude<TokenScope, "session">,
-  extraHeaders?: Record<string, string>,
-): GuardResult {
-  const config = getAuthConfig();
-  if (!config.ok) {
-    return { ok: false, response: json({ error: config.reason, code: "auth_not_configured" }, 503, extraHeaders) };
-  }
-  if (syncToken !== undefined && syncToken !== null && syncToken !== "") {
-    const payload = verifyToken(syncToken, scope, config.signingKey);
-    if (!payload) {
-      return {
-        ok: false,
-        response: json({ error: "Sync token is invalid or expired. Generate a new script in Settings.", code: "bad_sync_token" }, 401, extraHeaders),
-      };
-    }
-    return { ok: true, user: payload.u, userKey: userKey(payload.u) };
-  }
-  return requireSession(request, extraHeaders);
 }
 
 // ─── Login throttling ────────────────────────────────────────────────────────
