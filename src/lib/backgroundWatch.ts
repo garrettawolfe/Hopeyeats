@@ -13,6 +13,7 @@ import { tryAutoBook } from "@/lib/autoBook";
 import { getBookingList, removeBookings, stopBooking, type BookingList } from "@/lib/bookingList";
 import { accountKeyFor, bookingLock } from "@/lib/bookingLock";
 import { sevenRoomsBookingUrl } from "@/lib/externalMonitor";
+import { loadDropRecords, noteWindow, saveDropRecords, type DropRecord } from "@/lib/dropLog";
 import { formatDate, formatTime12, sendNtfyMessage } from "@/lib/notifications";
 import { addDays, nyDateString } from "@/lib/nyTime";
 import { isRedisConfigured } from "@/lib/redis";
@@ -56,6 +57,8 @@ interface Round {
   /** owners for whom nothing more is booked this round (an unclear answer, or a dead login) */
   halted: Set<string>;
   logins: Map<string, Promise<Login | null>>;
+  /** booking windows seen this round, by restaurant */
+  windows: Map<string, { end: string; at: number }>;
 }
 
 interface Login {
@@ -73,7 +76,7 @@ interface Job {
   round: Round;
 }
 
-type Checked = { ok: true; seen: Observation; bookable?: AvailabilitySlot[] } | { ok: false; problem: string; refused: boolean };
+type Checked = { ok: true; seen: Observation; bookable?: AvailabilitySlot[]; /** last date open for booking, when that is known */ windowEnd?: string } | { ok: false; problem: string; refused: boolean };
 
 async function checkResy({ config, restaurant, memory }: Job): Promise<Checked> {
   const target = { id: restaurant.id, name: restaurant.name, resyVenueId: restaurant.resyVenueId!, resyUrl: restaurant.resyUrl!, advanceDays: restaurant.advanceDays };
@@ -84,6 +87,7 @@ async function checkResy({ config, restaurant, memory }: Job): Promise<Checked> 
   return {
     ok: true,
     bookable: c.slots,
+    ...(c.windowEnd ? { windowEnd: c.windowEnd } : {}),
     seen: { slots: c.slots, readDates: c.authoritativeDates, soldOutDates: c.authoritativeDates.filter((d) => !c.okDates.includes(d)), unopenedDates: [...c.moreAvailableDates, ...(c.unreadDates ?? [])], horizon: addDays(nyDateString(), MAX_WINDOW_DAYS) },
   };
 }
@@ -94,7 +98,9 @@ async function checkSevenRooms({ config, restaurant }: Job): Promise<Checked> {
   const today = nyDateString();
   const wanted = Array.from({ length: SEVENROOMS_DAYS }, (_, i) => addDays(today, i));
   const readDates = c.readDates ?? [];
-  return { ok: true, seen: { slots: c.slots, readDates, soldOutDates: [], unopenedDates: wanted.filter((d) => !readDates.includes(d)), horizon: wanted[wanted.length - 1] } };
+  // The last date with a table. On the very last day we look at, it may only be our own limit.
+  const last = c.status === "ok" ? c.slots.map((s) => s.date).sort().at(-1) : undefined;
+  return { ok: true, ...(last && last < wanted[wanted.length - 1] ? { windowEnd: last } : {}), seen: { slots: c.slots, readDates, soldOutDates: [], unopenedDates: wanted.filter((d) => !readDates.includes(d)), horizon: wanted[wanted.length - 1] } };
 }
 
 function alertFor(restaurant: Restaurant, partySize: number, fresh: Array<{ date: string; time: string }>) {
@@ -153,6 +159,7 @@ const failedAttempts = new Map<string, number>();
 
 /** Test helper. */
 export function _resetWatchState(): void {
+  dropRecords = null;
   failedAttempts.clear();
 }
 
@@ -238,6 +245,7 @@ async function runJob(job: Job, check: (job: Job) => Promise<Checked>): Promise<
   // A failed check teaches nothing about tables: keep what was known.
   if (!result.ok) return { memory: { ...memory, attemptedAt: now, problem: result.problem }, refused: result.refused, ok: false };
 
+  if (result.windowEnd) job.round.windows.set(restaurant.id, { end: result.windowEnd, at: now });
   const matching = { ...result.seen, slots: result.seen.slots.filter((s) => slotMatchesFilters(s, config.filters)) };
   const next = observe(memory, matching, nyDateString(), now);
   if (job.autoBook && result.bookable && (await bookIfAllowed(job, result.bookable, next.fresh))) {
@@ -264,6 +272,24 @@ async function runJob(job: Job, check: (job: Job) => Promise<Checked>): Promise<
   return { memory: next.memory, refused: false, ok: true };
 }
 
+let dropRecords: Record<string, DropRecord> | null = null;
+
+/** Remember the booking windows seen this round, and log any date that has just opened. */
+async function noteDrops(round: Round): Promise<void> {
+  if (round.windows.size === 0) return;
+  const records = (dropRecords ??= await loadDropRecords());
+  const changed: Record<string, DropRecord> = {};
+  for (const [id, { end, at }] of round.windows) {
+    const before = records[id];
+    changed[id] = records[id] = noteWindow(before, end, at);
+    if (changed[id].drops.length > 0 && changed[id].drops.at(-1) !== before?.drops.at(-1)) {
+      const d = changed[id].drops.at(-1)!;
+      console.log(`[Drops] ${id} opened ${d.date} between ${new Date(d.after).toISOString()} and ${new Date(d.before).toISOString()}`);
+    }
+  }
+  await saveDropRecords(changed);
+}
+
 const longestWaitFirst = (a: Job, b: Job) => a.memory.attemptedAt - b.memory.attemptedAt;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -275,7 +301,7 @@ export async function runWatchRound(gapMs = 1500): Promise<void> {
   if (watches.length === 0) return;
 
   const now = Date.now();
-  const round: Round = { halted: new Set(), logins: new Map() };
+  const round: Round = { halted: new Set(), logins: new Map(), windows: new Map() };
   const jobs: Job[] = [];
   for (const config of watches) {
     const [memories, booking] = await Promise.all([loadMemory(config.owner), getBookingList(config.owner), flushOutbox(config.owner, config.topic)]);
@@ -332,6 +358,7 @@ export async function runWatchRound(gapMs = 1500): Promise<void> {
   };
 
   await Promise.all([oneAtATime(resyRound), sevenRoomsRound()]);
+  await noteDrops(round).catch((err) => console.error("[Drops] not saved:", err instanceof Error ? err.message : err));
   for (const [owner, memories] of changed) {
     // Turned off meanwhile: do not bring back what was just forgotten.
     if (await getWatch(owner)) await saveMemory(owner, memories);

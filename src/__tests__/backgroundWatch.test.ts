@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeKV } from "./helpers/fakeKv";
 import { getAuthConfig, issueSessionToken, sealSecret, SESSION_COOKIE } from "@/lib/auth";
+import { loadDropRecords, noteWindow, observedDropTime, roundTimeIn } from "@/lib/dropLog";
 import { _resetPushDedupe, claimPush } from "@/lib/pushDedupe";
 import { diffWatchSettings, mergeWatchChanges } from "@/lib/watchSettings";
 import { _resetWatchState, runWatchRound } from "@/lib/backgroundWatch";
@@ -71,6 +72,29 @@ describe("what counts as a new table", () => {
   });
 });
 
+describe("timing releases", () => {
+  const MIN = 60_000;
+  const nine = Date.parse("2026-12-28T14:00:00Z"); // 9:00 AM New York
+  it("counts only a window that grew by one day between two close checks", () => {
+    const a = noteWindow(undefined, "2027-01-10", nine - 5 * MIN);
+    expect(noteWindow(a, "2027-01-11", nine + 4 * MIN).drops).toHaveLength(1);
+    expect(noteWindow(a, "2027-01-13", nine + 4 * MIN).drops).toHaveLength(0);
+    expect(noteWindow(a, "2027-01-11", nine + 5 * 60 * MIN).drops).toHaveLength(0);
+    // The last day selling out and coming back is not a release.
+    const back = noteWindow(noteWindow(a, "2027-01-09", nine), "2027-01-10", nine + 4 * MIN);
+    expect(back).toMatchObject({ end: "2027-01-10", drops: [] });
+  });
+  it("names a time only when exactly one round time fits, and only when days agree", () => {
+    const drop = (from: number, to: number) => ({ date: "x", after: nine + from * MIN, before: nine + to * MIN });
+    expect(roundTimeIn(drop(-5, 4))).toBe("09:00");
+    expect(roundTimeIn(drop(3, 15))).toBeNull();
+    expect(roundTimeIn(drop(-5, 36))).toBeNull();
+    const rec = (...drops: ReturnType<typeof drop>[]) => ({ end: "", at: 0, drops });
+    expect(observedDropTime(rec(drop(-5, 4), drop(-2, 9), drop(25, 33)))).toEqual({ time: "09:00", seen: 2, of: 3 });
+    expect(observedDropTime(rec(drop(-5, 4), drop(25, 33)))).toBeNull();
+  });
+});
+
 // ── Whole rounds against fake platforms ──────────────────────────────────────
 
 const json = (d: unknown, status = 200) => new Response(JSON.stringify(d), { status });
@@ -79,6 +103,7 @@ const saved = { ...process.env };
 let kv: FakeKV;
 let tables: Record<number, string[]>; // Resy venue → times on FRIDAY
 let srTimes: string[];
+let lastDay: string;
 let srBadStart: string;
 let resyDown: boolean;
 let ntfyDown: boolean;
@@ -101,7 +126,7 @@ beforeEach(() => {
   _resetWatchState();
   _resetResyCaches();
   bookCalls = []; held = []; userStatus = 200; reservationsDown = false; noCard = false; bookReply = () => null;
-  tables = {}; srTimes = []; srBadStart = ""; resyDown = false; ntfyDown = false; pushes = []; resyCalls = []; booked = 0;
+  tables = {}; srTimes = []; srBadStart = ""; lastDay = ""; resyDown = false; ntfyDown = false; pushes = []; resyCalls = []; booked = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: unknown, init?: { body?: string; headers?: Record<string, string> }) => {
     const u = new URL(String(input));
     if (u.host === "ntfy.sh") {
@@ -126,7 +151,7 @@ beforeEach(() => {
       const id = Number(u.searchParams.get("venue_id"));
       resyCalls.push(id);
       if (resyDown) return new Response("<html>denied</html>", { status: 500 });
-      return json({ last_calendar_day: addDays(FRIDAY, 7), scheduled: [{ date: FRIDAY, inventory: { reservation: tables[id]?.length ? "available" : "sold-out" } }] });
+      return json({ last_calendar_day: lastDay || addDays(FRIDAY, 7), scheduled: [{ date: FRIDAY, inventory: { reservation: tables[id]?.length ? "available" : "sold-out" } }] });
     }
     if (u.pathname === "/4/find") {
       const b = JSON.parse(init!.body!);
@@ -309,6 +334,19 @@ describe("background rounds", () => {
     expect(new Set(resyCalls).size).toBe(5);
     await round();
     expect(new Set(resyCalls).size).toBe(7);
+  });
+
+  it("learns when a restaurant releases a new date, across restarts and quietly otherwise", async () => {
+    await watch();
+    const at = (iso: string) => { vi.setSystemTime(new Date(iso)); kv.strings.delete("wolfepack:watch:leader"); _resetWatchState(); return runWatchRound(0); };
+    lastDay = "2027-01-10";
+    await at("2026-12-28T14:50:00Z"); // 9:50 AM New York
+    await at("2026-12-28T14:58:00Z");
+    lastDay = "2027-01-11";
+    await at("2026-12-28T15:07:00Z");
+    const record = (await loadDropRecords()).lilia;
+    expect(record.drops).toHaveLength(1);
+    expect(observedDropTime(record)).toEqual({ time: "10:00", seen: 1, of: 1 });
   });
 
   it("two server processes do not both run a round", async () => {

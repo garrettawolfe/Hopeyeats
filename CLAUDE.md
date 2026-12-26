@@ -71,6 +71,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `outbox.ts` | Phone messages that must arrive (booked, unclear) are kept in Redis until ntfy takes them |
 | `autoBook.ts` | The rules for booking one table unattended, shared by the page's auto-book and the background watcher |
 | `backgroundWatch.ts` | Phone alerts, and optional booking, with no browser open: a loop started by `src/instrumentation.ts` when the server starts. Every 90 s it checks the 5 Resy and 2 SevenRooms restaurants that have waited longest, under the same pacing and pause rules as the page. Rests 2-7 AM New York. OpenTable is not covered. |
+| `dropLog.ts` | Learns release times: the watcher records between which two checks a booking window grew by a day (`[Drops]` in the logs, `/api/drop-times`) |
 | `watchDiff.ts` | What counts as a new table (pure). A failed check, a first look, or a date not opened before is never news. |
 | `watchSettings.ts`, `pushDedupe.ts` | A device saves only what changed on it (PATCH), so devices do not overwrite each other; the page and the watcher never push the same table twice |
 | `watchStore.ts` | Per-user alert settings and memory in Redis; one server process per round |
@@ -97,6 +98,7 @@ All three pages are wrapped in `<AuthGate>` (server-verified session) and `<AppS
 | `resy-notify` | Place Resy Notify requests; per-user log |
 | `scheduled-snipes` | Create / list / cancel snipes |
 | `cron/snipe-scheduler` | QStash callback ~45 s before the drop: claims the run, waits for the drop, runs `runSnipe` |
+| `drop-times` | Release times the server has seen for itself |
 | `timer-test` | "Test the timer" on the Snipe tab: a real delayed QStash call to the snipe callback that books nothing |
 | `opentable-monitor`, `sevenrooms-monitor` | External availability with explicit `status` per restaurant |
 | `resy-cookies`, `ot-cookies` | Optional per-user cookie sync |
