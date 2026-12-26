@@ -108,7 +108,7 @@ function alertFor(restaurant: Restaurant, partySize: number, fresh: Array<{ date
   if (fresh.length > MAX_LINES) lines.push(`+${fresh.length - MAX_LINES} more`);
   const click = platformOf(restaurant) === "resy"
     ? `${restaurant.resyUrl}?date=${fresh[0].date}&seats=${partySize}`
-    : sevenRoomsBookingUrl(restaurant.sevenRoomsVenueId!, fresh[0].date, partySize);
+    : sevenRoomsBookingUrl(restaurant.sevenRoomsVenueId!, fresh[0].date, partySize, fresh[0].time);
   return {
     title: `${restaurant.name}: ${fresh.length} new table${fresh.length === 1 ? "" : "s"} for ${partySize}`,
     body: lines.join("\n"),

@@ -242,8 +242,8 @@ describe("SevenRooms / OpenTable parsing", () => {
   it("builds deep links", () => {
     expect(openTableRestaurantUrl("don-angie-new-york")).toBe("https://www.opentable.com/r/don-angie-new-york");
     expect(openTableRestaurantUrl("x", "2026-02-13", "19:30", 4)).toBe("https://www.opentable.com/r/x?covers=4&dateTime=2026-02-13T19%3A30");
-    expect(sevenRoomsBookingUrl("pearlbox")).toBe("https://www.sevenrooms.com/reservations/pearlbox");
-    expect(sevenRoomsBookingUrl("pearlbox", "2026-02-13", 2)).toBe("https://www.sevenrooms.com/reservations/pearlbox?date=2026-02-13&party_size=2");
+    expect(sevenRoomsBookingUrl("pearlbox")).toBe("https://www.sevenrooms.com/explore/pearlbox/reservations/create/search");
+    expect(sevenRoomsBookingUrl("pearlbox", "2026-02-13", 2, "20:30")).toBe("https://www.sevenrooms.com/explore/pearlbox/reservations/create/search?date=2026-02-13&party_size=2&start_time=20%3A30");
   });
 });
 
@@ -334,11 +334,11 @@ describe("input hygiene", () => {
   });
 
   it("the Worker only receives restaurants with a known fixed drop time, in 24h form", () => {
-    const { accepted, rejected } = buildWorkerRestaurants([{ id: "lilia", partySize: 4 }, { id: "kisa" }, { id: "misi" }, { id: "nope" }, { id: "don-angie" }]);
+    const { accepted, rejected } = buildWorkerRestaurants([{ id: "lilia", partySize: 4 }, { id: "kisa" }, { id: "commerce-inn" }, { id: "nope" }, { id: "don-angie" }]);
     expect(accepted.find((r) => r.id === "lilia")).toMatchObject({ dropTime: "10:00", advanceDays: 27, partySize: 4, resyVenueId: 418 });
     // "12:00 AM ET" must become midnight, not noon or "12".
     expect(accepted.find((r) => r.id === "kisa")?.dropTime).toBe("00:00");
-    expect(rejected.map((r) => r.id).sort()).toEqual(["don-angie", "misi", "nope"]);
+    expect(rejected.map((r) => r.id).sort()).toEqual(["commerce-inn", "don-angie", "nope"]);
     for (const r of accepted) expect(r.dropTime).toMatch(/^\d{2}:\d{2}$/);
   });
 });

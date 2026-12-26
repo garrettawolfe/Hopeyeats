@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { restaurants } from "@/data/restaurants";
 import BackgroundAlertsCard from "@/components/BackgroundAlertsCard";
+import PlatformAlerts from "@/components/PlatformAlerts";
 import ResyConnectCard from "@/components/ResyConnectCard";
 import ResyCookieSync from "@/components/ResyCookieSync";
 import { apiFetch } from "@/lib/clientApi";
@@ -587,12 +588,7 @@ export default function SettingsDrawer({ open, onClose, settings, onSettingsChan
           {/* Other platforms */}
           <section className="mb-7">
             <SectionTitle>OpenTable, SevenRooms, DoorDash</SectionTitle>
-            <div className="p-3 bg-stone-50 rounded-xl text-xs text-stone-700 space-y-1.5 leading-relaxed">
-              <p><strong>SevenRooms:</strong> open tables are read from SevenRooms&apos; public booking widget about every 5 minutes. Booking happens on SevenRooms.</p>
-              <p><strong>OpenTable:</strong> OpenTable usually blocks requests from servers. When it does, the card says so and links to OpenTable — use OpenTable&apos;s own &quot;notify me&quot; alerts for those restaurants.</p>
-              <p><strong>DoorDash:</strong> its restaurants here are checked through SevenRooms, which runs their bookings.</p>
-              <p>None of these can be booked or sniped from this app.</p>
-            </div>
+            <PlatformAlerts partySize={settings.partySize} done={settings.platformAlerts} onChange={(platformAlerts) => update({ platformAlerts })} />
 
             <button
               type="button"

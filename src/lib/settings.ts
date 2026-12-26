@@ -31,6 +31,8 @@ export interface AppSettings {
   monitoredIds: string[];
   /** restaurants synced to the Cloudflare drop-time Worker */
   workerRestaurantIds: string[];
+  /** alerts the person switched on at other platforms: "<platform>:<restaurant id>" */
+  platformAlerts: string[];
   // Notifications
   browserNotificationsEnabled: boolean;
   ntfyEnabled: boolean;
@@ -62,6 +64,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoBookIds: [],
   monitoredIds: [],
   workerRestaurantIds: [],
+  platformAlerts: [],
   browserNotificationsEnabled: true,
   ntfyEnabled: false,
   ntfyTopic: "",
@@ -177,6 +180,7 @@ export function normalizeSettings(raw: unknown): AppSettings {
     autoBookIds: strArray(r.autoBookIds, []),
     monitoredIds: strArray(r.monitoredIds, []),
     workerRestaurantIds: strArray(r.workerRestaurantIds, []),
+    platformAlerts: strArray(r.platformAlerts, []),
     browserNotificationsEnabled: bool(r.browserNotificationsEnabled, true),
     ntfyEnabled: bool(r.ntfyEnabled, false),
     ntfyTopic: str(r.ntfyTopic),

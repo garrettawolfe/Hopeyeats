@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 
 import type { Restaurant } from "@/data/restaurants";
 import { verification } from "@/data/verification";
+import type { ObservedDropTime } from "@/lib/dropLog";
 import type { LogLevel } from "@/lib/logger";
 import TimerTest from "@/components/TimerTest";
 import { apiFetch } from "@/lib/clientApi";
@@ -64,9 +65,8 @@ function timesFromWindows(
   return result;
 }
 
-const DROP_TIME_OPTIONS = [
-  "00:00", "08:00", "09:00", "10:00", "11:00", "12:00",
-];
+/** Every half hour of the day. */
+const DROP_TIME_OPTIONS = Array.from({ length: 48 }, (_, i) => `${String(Math.floor(i / 2)).padStart(2, "0")}:${i % 2 ? "30" : "00"}`);
 
 function formatTime12(t: string): string {
   const [h, m] = t.split(":").map(Number);
@@ -89,7 +89,20 @@ function getDropDate(restaurant: Restaurant, scheduleDropTime: string): string |
   }
 }
 
-export default function SnipePanel({ restaurants, isAuthenticated, authToken, partySize: defaultPartySize, dayTimeWindows, ntfyTopic, onLog }: Props) {
+export default function SnipePanel({ restaurants: allRestaurants, isAuthenticated, authToken, partySize: defaultPartySize, dayTimeWindows, ntfyTopic, onLog }: Props) {
+  // Release times the server has watched happen fill in for ones nobody has confirmed.
+  const [observed, setObserved] = useState<Record<string, ObservedDropTime>>({});
+  useEffect(() => {
+    apiFetch("/api/drop-times")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => { if (data?.observed) setObserved(data.observed); })
+      .catch(() => {});
+  }, []);
+  const restaurants = useMemo(
+    () => allRestaurants.map((r) => (observed[r.id] && verification[r.id]?.dropTime !== "verified" ? { ...r, bookingTime: `${formatTime12(observed[r.id].time)} ET` } : r)),
+    [allRestaurants, observed],
+  );
+
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [snipePartySize, setSnipePartySize] = useState(defaultPartySize);
   const [dates, setDates] = useState<string[]>([]);
@@ -406,6 +419,8 @@ export default function SnipePanel({ restaurants, isAuthenticated, authToken, pa
                     {r.bookingTime
                       ? conf === "verified"
                         ? <>Releases at {r.bookingTime.replace(" ET", "")} New York time.</>
+                        : observed[id]
+                        ? <>This app saw it release around {r.bookingTime.replace(" ET", "")} New York time on {observed[id].seen} of the last {observed[id].of} timed release{observed[id].of === 1 ? "" : "s"}.</>
                         : <span className="text-amber-800">Release time {r.bookingTime.replace(" ET", "")} is unconfirmed — check the restaurant&apos;s Resy page.</span>
                       : <span className="text-amber-800">Release time unknown — set the drop time yourself from the restaurant&apos;s Resy page.</span>}
                   </li>

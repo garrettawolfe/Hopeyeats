@@ -99,19 +99,22 @@ export function parseSevenRoomsAvailability(json: unknown, partySize: number): E
   return dedupeSort(slots);
 }
 
-export function sevenRoomsBookingUrl(venueSlug: string, date?: string, partySize?: number): string {
-  const base = `https://www.sevenrooms.com/reservations/${encodeURIComponent(venueSlug)}`;
+/** Opens the venue's search page with party, date and time already filled in (format checked 2026-12-25). */
+export function sevenRoomsBookingUrl(venueSlug: string, date?: string, partySize?: number, time?: string): string {
   const params = new URLSearchParams();
   if (date) params.set("date", date);
   if (partySize) params.set("party_size", String(partySize));
+  if (time) params.set("start_time", time);
   const qs = params.toString();
-  return qs ? `${base}?${qs}` : base;
+  return `https://www.sevenrooms.com/explore/${encodeURIComponent(venueSlug)}/reservations/create/search${qs ? `?${qs}` : ""}`;
 }
 
 /**
  * DoorDash's reservation pages are SevenRooms venues under the same slug
  * (seen on several restaurants' own "Reserve" links).
  */
+export const ON_DOORDASH = new Set(["thecornerstore", "pearlbox", "450wbroadway", "theeightysix", "cafecharmant"]);
+
 export function doorDashReservationUrl(venueSlug: string): string {
   return `https://www.doordash.com/reservations/r/${encodeURIComponent(venueSlug)}`;
 }
@@ -191,7 +194,7 @@ export function platformLinks(
   if (r.reservationMethod === "sevenrooms" && r.sevenRoomsVenueId) {
     return [
       { label: "SevenRooms", url: sevenRoomsBookingUrl(r.sevenRoomsVenueId, undefined, partySize) },
-      { label: "DoorDash", url: doorDashReservationUrl(r.sevenRoomsVenueId) },
+      ...(ON_DOORDASH.has(r.sevenRoomsVenueId) ? [{ label: "DoorDash", url: doorDashReservationUrl(r.sevenRoomsVenueId) }] : []),
     ];
   }
   return r.website ? [{ label: "Website", url: r.website }] : [];

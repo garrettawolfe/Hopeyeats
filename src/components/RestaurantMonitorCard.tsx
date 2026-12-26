@@ -209,7 +209,7 @@ export default function RestaurantMonitorCard({
                     const href = method === "opentable" && restaurant.openTableSlug
                       ? openTableRestaurantUrl(restaurant.openTableSlug, date, slot.time, partySize)
                       : method === "sevenrooms" && restaurant.sevenRoomsVenueId
-                        ? sevenRoomsBookingUrl(restaurant.sevenRoomsVenueId, date, partySize)
+                        ? sevenRoomsBookingUrl(restaurant.sevenRoomsVenueId, date, partySize, slot.time)
                         : platformLinks[0]?.url ?? "#";
                     return (
                       <a
